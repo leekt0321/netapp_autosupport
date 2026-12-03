@@ -16,13 +16,18 @@ BORDER_RIGHT = 2
 BORDER_BOTTOM = 4
 BORDER_LEFT = 8
 BORDER_ALL = BORDER_TOP | BORDER_RIGHT | BORDER_BOTTOM | BORDER_LEFT
-STYLE_KINDS = ["data", "title", "header", "empty", "good", "bad", "strong"]
+STYLE_KINDS = ["data", "title", "header", "empty", "good", "bad", "strong", "wrapped"]
 
 GOOD_STATUS = {"up", "online", "healthy", "normal", "ok"}
 BAD_STATUS = {"down", "offline", "degraded", "unhealthy", "failed", "failure", "error", "emergency", "alert", "link not connected", "no link"}
 
 
+class MultilineText(str):
+    pass
+
+
 def safe_text(value: Any) -> str:
+    preserve_newlines = isinstance(value, MultilineText)
     if value is None:
         return "-"
     if isinstance(value, list):
@@ -33,7 +38,8 @@ def safe_text(value: Any) -> str:
     text = str(value).strip()
     if not text:
         text = "-"
-    text = re.sub(r"[ \t]*[\r\n]+[ \t]*", " ", text).replace("\t", " ")
+    newline_replacement = "\n" if preserve_newlines else " "
+    text = re.sub(r"[ \t]*[\r\n]+[ \t]*", newline_replacement, text).replace("\t", " ")
     text = re.sub(r"[\x00-\x08\x0B\x0C\x0E-\x1F]", "", text)
     return text[:MAX_CELL_TEXT]
 
@@ -122,15 +128,11 @@ def natural_key(value: Any) -> list[tuple[int, Any]]:
     return [(0, int(part)) if part.isdigit() else (1, part.lower()) for part in re.split(r"(\d+)", safe_text(value))]
 
 
-def failover_target_rows(data: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    for item in data:
-        targets = [target.strip() for target in safe_text(item.get("targets")).split(",") if target.strip() and target.strip() != "-"]
-        if not targets:
-            rows.append(item)
-            continue
-        rows.extend({**item, "targets": target} for target in targets)
-    return rows
+def failover_targets_cell(value: Any) -> MultilineText | str:
+    targets = [target.strip() for target in safe_text(value).split(",") if target.strip() and target.strip() != "-"]
+    if not targets:
+        return "-"
+    return MultilineText("\n".join(f"• {target}" for target in targets))
 
 
 def lun_type_details(row: dict[str, Any]) -> str:
@@ -200,6 +202,30 @@ def build_overview(report: dict[str, Any]) -> list[list[Any]]:
     mgmt = cluster.get("management", {})
     add_table(rows, "Cluster Mgmt IP", ["LIF", "IP", "Port"], mgmt.get("cluster", []), [("LIF", "lif"), ("IP", "ip"), ("Port", "port")])
     add_table(rows, "Node Mgmt IP", ["Node", "LIF", "IP", "Port"], mgmt.get("nodes", []), [("Node", "node"), ("LIF", "lif"), ("IP", "ip"), ("Port", "port")])
+    ntp = report.get("ntp", {})
+    sync_labels = {"synchronized": "동기화 중", "unsynchronized": "동기화 안 됨", "no-source": "선택된 시간원 없음", "conflict": "수집 상태 상충", "unknown": "확인 불가"}
+    external_labels = {"selected": "외부 서버 직접 선택", "responding": "최근 응답 있음 · 직접 선택 아님", "no-response": "최근 응답 기록 없음", "not-configured": "설정된 서버 없음", "unknown": "확인 불가"}
+    add_table(rows, "NTP 상태 (ASUP 수집 당시)", ["Node", "설정 서버", "선택된 시간원", "동기화 상태", "설정 서버 사용·응답", "ASUP 수집 시각", "이전 정보 유지"], ntp.get("nodes", []), [
+        ("Node", "node"), ("설정 서버", lambda row: ", ".join(row.get("configuredServers", [])) or "-"),
+        ("선택된 시간원", lambda row: row.get("selectedSource") or "-"),
+        ("동기화 상태", lambda row: sync_labels.get(row.get("syncStatus"), "확인 불가")),
+        ("설정 서버 사용·응답", lambda row: external_labels.get(row.get("externalStatus"), "확인 불가")),
+        ("ASUP 수집 시각", lambda row: row.get("collectedAt") or "-"),
+        ("이전 정보 유지", lambda row: "예" if row.get("carriedForward") else "아니오"),
+    ])
+    snmp_usage = {"disabled": "서비스 비활성", "enabled-unverified": "활성화됨 · 실제 통신 미확인", "conflict": "활성 설정 상충", "unknown": "확인 불가"}
+    snmp_traps = {"disabled": "서비스 또는 트랩 비활성", "configured-unverified": "전송 설정됨 · 성공 미확인", "no-destination": "트랩 대상 없음", "unknown": "확인 불가"}
+    def snmp_flag(value):
+        return "활성" if value is True else "비활성" if value is False else "확인 불가"
+    add_table(rows, "SNMP 상태 (ASUP 수집 당시)", ["Node", "SNMP 서비스", "사용 판정", "트랩 활성 설정", "트랩 대상", "트랩 전송 판정", "Community 수", "ASUP 수집 시각"], report.get("snmp", {}).get("nodes", []), [
+        ("Node", "node"), ("SNMP 서비스", lambda row: snmp_flag(row.get("serviceEnabled"))),
+        ("사용 판정", lambda row: snmp_usage.get(row.get("usageStatus"), "확인 불가")),
+        ("트랩 활성 설정", lambda row: snmp_flag(row.get("trapsEnabled"))),
+        ("트랩 대상", lambda row: ", ".join(row.get("trapHosts", [])) or "-"),
+        ("트랩 전송 판정", lambda row: snmp_traps.get(row.get("trapStatus"), "확인 불가")),
+        ("Community 수", lambda row: row.get("communityCount") if row.get("communityCount") is not None else "미수집"),
+        ("ASUP 수집 시각", lambda row: row.get("collectedAt") or "-"),
+    ])
     return rows
 
 
@@ -251,8 +277,8 @@ def build_network(report: dict[str, Any]) -> list[list[Any]]:
             add_table(rows, f"Network Port · {node}", port_headers, node_ports, port_columns)
     else:
         add_table(rows, "Network Port", port_headers, [], port_columns)
-    add_table(rows, "Failover Group", ["Vserver", "Failover Group", "Broadcast Domain", "Targets"], failover_target_rows(report.get("failoverGroups", [])), [
-        ("Vserver", "vserver"), ("Failover Group", "group"), ("Broadcast Domain", "broadcastDomain"), ("Targets", "targets"),
+    add_table(rows, "Failover Group", ["Vserver", "Failover Group", "Broadcast Domain", "Targets"], report.get("failoverGroups", []), [
+        ("Vserver", "vserver"), ("Failover Group", "group"), ("Broadcast Domain", "broadcastDomain"), ("Targets", lambda row: failover_targets_cell(row.get("targets"))),
     ])
     return rows
 
@@ -492,7 +518,7 @@ def column_spans(block_rows: list[list[Any]]) -> list[int]:
     lengths = [0] * max_cols
     for row in block_rows:
         for idx, value in enumerate(row):
-            lengths[idx] = max(lengths[idx], len(safe_text(value)))
+            lengths[idx] = max(lengths[idx], max((len(line) for line in safe_text(value).splitlines()), default=0))
 
     spans = []
     for length in lengths:
@@ -528,7 +554,7 @@ def cell_xml(col_idx: int, row_idx: int, value: Any, kind: str, mask: int, blank
 
 
 def desired_width(value: Any, kind: str) -> float:
-    length = len(safe_text(value))
+    length = max((len(line) for line in safe_text(value).splitlines()), default=0)
     if kind == "title":
         return min(max(length + 2, 14), 28)
     if kind == "header":
@@ -571,7 +597,8 @@ def worksheet_column_widths(rows: list[list[Any]], kinds: list[str]) -> list[flo
 def estimated_row_height(row: list[Any], kind: str, spans: list[int], col_widths: list[float]) -> int:
     if kind == "title":
         return 22
-    return 18
+    line_count = max((len(safe_text(value).splitlines()) for value in row), default=1)
+    return max(18, line_count * 18)
 
 
 def append_table_cells(
@@ -605,6 +632,8 @@ def append_table_cells(
         value = row[idx] if idx < len(row) else ""
         if kind == "header":
             cell_kind = "header"
+        elif isinstance(value, MultilineText):
+            cell_kind = "wrapped"
         else:
             cell_kind = status_kind(value)
             if idx in emphasis_cols and cell_kind == "data":
@@ -740,12 +769,14 @@ def styles_xml() -> str:
         "good": (4, 5),
         "bad": (3, 4),
         "strong": (2, 0),
+        "wrapped": (0, 0),
     }
     xfs = []
     for kind in STYLE_KINDS:
         font_id, fill_id = kind_formats[kind]
+        wrap_text = "1" if kind == "wrapped" else "0"
         xfs.extend(
-            f'<xf numFmtId="0" fontId="{font_id}" fillId="{fill_id}" borderId="{mask}" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center" wrapText="0"/></xf>'
+            f'<xf numFmtId="0" fontId="{font_id}" fillId="{fill_id}" borderId="{mask}" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center" wrapText="{wrap_text}"/></xf>'
             for mask in range(16)
         )
 

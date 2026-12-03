@@ -12,6 +12,8 @@
       <nav>
         <a href="#overview">개요</a>
         <a href="#ingest">업로드</a>
+        <a href="#ntp">NTP</a>
+        <a href="#snmp">SNMP</a>
         <a href="#hardware">하드웨어</a>
         <a href="#network">네트워크</a>
         <a href="#cifs">CIFS</a>
@@ -45,10 +47,20 @@
       <section class="section ingest" id="ingest">
         <div class="section__head">
           <h2>업로드 및 저장</h2>
-          <p>원본은 분석 후 버리고, 작은 JSON 리포트만 저장합니다</p>
+          <p>고객사별 장비 관리 · 샤시별 최신본과 이전 이력 10개 보관</p>
+        </div>
+        <div class="site-toolbar">
+          <label class="site-field" for="siteSelect">조회할 사이트 (고객사)
+            <select id="siteSelect"><option value="unassigned">미분류</option></select>
+          </label>
+          <button class="button" id="createSiteButton" type="button">사이트 추가</button>
+          <button class="button" id="renameSiteButton" type="button">이름 수정</button>
+          <button class="button" id="deleteSiteButton" type="button">사이트 삭제</button>
+          <span class="subtle" id="siteSummary" aria-live="polite"></span>
         </div>
         <div class="ingest-grid">
           <form id="uploadForm" class="upload-panel">
+            <p class="subtle" style="grid-column: 1 / -1">업로드는 Chassis ID로 기존 소속 사이트에 자동 저장됩니다. 등록된 장비가 없으면 미분류로 저장됩니다.</p>
             <label class="drop-zone">
               <span>AutoSupport 압축 파일</span>
               <strong>.7z 또는 .zip 여러 개 선택</strong>
@@ -61,12 +73,12 @@
             </label>
             <div class="upload-actions">
               <button class="button button--dark" id="uploadButton" type="submit">분석하고 JSON 저장</button>
-              <p id="uploadStatus" class="subtle">로컬 서버 실행 시 업로드 기능을 사용할 수 있습니다.</p>
+              <p id="uploadStatus" class="subtle" role="status">로컬 서버 실행 시 업로드 기능을 사용할 수 있습니다.</p>
             </div>
           </form>
           <aside class="library">
             <div class="library__head">
-              <h3>저장된 리포트</h3>
+              <h3>장비별 리포트 및 이력</h3>
               <button class="button" id="refreshReportsButton" type="button">새로고침</button>
             </div>
             <p class="storage-path" id="storagePathLine">저장 위치 확인 중...</p>
@@ -75,7 +87,42 @@
         </div>
       </section>
 
+      <section class="section" id="configurationHistory">
+        <div class="section__head">
+          <h2>장비 식별 및 형상 변경</h2>
+          <p id="comparisonSummary">장비 리포트를 선택하세요.</p>
+        </div>
+        <p id="deviceIdentityLine" class="identity-line"></p>
+        <p id="reportScopeLine" class="subtle"></p>
+        <button class="button" id="previousReportButton" type="button" hidden>직전 이력 열기</button>
+        <div class="table-wrap wide"><table id="comparisonTable"></table></div>
+      </section>
+
       <section class="metrics" id="metricGrid"></section>
+
+      <section class="section" id="ntp">
+        <div class="section__head">
+          <h2>NTP 설정 및 동기화 상태</h2>
+          <p>ASUP 수집 당시 기준 · 실시간 상태를 확인하려면 장비에서 새 ASUP를 수집하세요.</p>
+        </div>
+        <p id="ntpSummaryLine" class="subtle"></p>
+        <div class="table-wrap wide"><table id="ntpNodeTable"></table></div>
+        <h3 class="table-title">시간원별 응답 기록</h3>
+        <p class="subtle">설정된 서버와 피어를 구분합니다. 응답 기록은 최근 최대 8회 폴링 기준이며, 응답이 있어도 선택된 시간원은 아닐 수 있습니다.</p>
+        <div class="table-wrap wide"><table id="ntpPeerTable"></table></div>
+        <details><summary>수집된 NTP 원문 확인</summary><div id="ntpRaw"></div></details>
+      </section>
+
+      <section class="section" id="snmp">
+        <div class="section__head">
+          <h2>SNMP 설정 및 사용 판정</h2>
+          <p>ASUP 수집 당시 기준 · 서비스 활성화와 실제 모니터링 통신은 구분합니다.</p>
+        </div>
+        <p id="snmpSummaryLine" class="subtle"></p>
+        <div class="table-wrap wide"><table id="snmpNodeTable"></table></div>
+        <p class="subtle">Community 값은 저장·표시하지 않고 개수만 표시합니다. 트랩 활성 설정과 대상이 있어도 전송 성공이 확인된 것은 아닙니다.</p>
+        <details><summary>판정 근거 확인</summary><div class="table-wrap"><table id="snmpEvidenceTable"></table></div></details>
+      </section>
 
       <section class="section">
         <div class="section__head">
@@ -288,7 +335,29 @@
       </section>
     </main>
 
-    <script src="report-data.js"></script>
+    <dialog id="siteDialog">
+      <form id="siteForm" class="dialog-form">
+        <h2 id="siteDialogTitle">사이트 추가</h2>
+        <label class="site-field">고객사 이름<input id="siteNameInput" required maxlength="100" autocomplete="off" /></label>
+        <p id="siteDialogError" class="subtle" role="alert"></p>
+        <div class="dialog-actions">
+          <button class="button" type="button" data-close-dialog="siteDialog">취소</button>
+          <button class="button button--dark" type="submit">저장</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="deviceDialog">
+      <form id="deviceForm" class="dialog-form">
+        <h2 id="deviceDialogTitle">장비 이동</h2>
+        <p id="deviceDialogDescription" class="subtle"></p>
+        <label class="site-field"><span id="deviceTargetLabel">대상 사이트</span><select id="deviceTargetSelect" required></select></label>
+        <p id="deviceDialogError" class="subtle" role="alert"></p>
+        <div class="dialog-actions">
+          <button class="button" type="button" data-close-dialog="deviceDialog">취소</button>
+          <button class="button button--dark" type="submit">적용</button>
+        </div>
+      </form>
+    </dialog>
     <script src="app.js"></script>
   </body>
 </html>

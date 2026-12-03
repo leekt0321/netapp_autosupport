@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 import uuid
 import zipfile
@@ -13,9 +14,41 @@ from datetime import datetime
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
-from parser import build_report
+
+def ensure_sqlite_runtime() -> None:
+    """Some minimal Python distributions omit _sqlite3; use a complete local runtime.
+
+    Keeps the existing service command working without installing packages or
+    editing its system configuration. All application dependencies are stdlib.
+    """
+    try:
+        import sqlite3  # noqa: F401
+        return
+    except ImportError:
+        pass
+    candidates = [shutil.which("python3"), "/usr/bin/python3"]
+    checked = {str(Path(sys.executable).resolve())}
+    for candidate in candidates:
+        if not candidate or not Path(candidate).is_file():
+            continue
+        resolved = str(Path(candidate).resolve())
+        if resolved in checked:
+            continue
+        checked.add(resolved)
+        result = subprocess.run([candidate, "-c", "import sqlite3; import sys; assert sys.version_info >= (3, 9)"],
+                                capture_output=True, timeout=10)
+        if result.returncode == 0:
+            print(f"SQLite-enabled Python runtime: {candidate}", flush=True)
+            os.execv(candidate, [candidate, str(Path(__file__).resolve()), *sys.argv[1:]])
+    raise RuntimeError("SQLite 모듈이 포함된 Python 3.9 이상으로 server.py를 실행하세요.")
+
+
+if __name__ == "__main__":
+    ensure_sqlite_runtime()
+
+from inventory import Inventory, build_chassis_reports
 from excel_export import export_report_xlsx
 
 
@@ -25,12 +58,14 @@ EXTRACTED = ROOT / "work" / "extracted"
 REPORTS = ROOT / "reports"
 STATIC_FILES = {"", "index.html", "app.js", "styles.css", "report-data.js"}
 MAX_UPLOAD_BYTES = 4 * 1024 * 1024 * 1024
+inventory = Inventory(REPORTS)
 
 
 def ensure_dirs() -> None:
     UPLOADS.mkdir(exist_ok=True)
     EXTRACTED.mkdir(parents=True, exist_ok=True)
     REPORTS.mkdir(exist_ok=True)
+    inventory.ensure()
 
 
 def find_7za() -> str | None:
@@ -64,7 +99,11 @@ def parse_multipart(body: bytes, content_type: str) -> list[tuple[str, bytes]]:
     delimiter = b"--" + boundary
 
     for raw_part in body.split(delimiter):
-        raw_part = raw_part.strip(b"\r\n")
+        # Remove MIME framing only; binary archives may themselves end in CR/LF.
+        if raw_part.startswith(b"\r\n"):
+            raw_part = raw_part[2:]
+        if raw_part.endswith(b"\r\n"):
+            raw_part = raw_part[:-2]
         if not raw_part or raw_part == b"--":
             continue
         if b"\r\n\r\n" not in raw_part:
@@ -76,7 +115,7 @@ def parse_multipart(body: bytes, content_type: str) -> list[tuple[str, bytes]]:
             continue
         filename = filename_match.group(1).encode("latin-1", errors="replace").decode("utf-8", errors="replace")
         if filename:
-            parts.append((filename, data.rstrip(b"\r\n")))
+            parts.append((filename, data))
     return parts
 
 
@@ -108,53 +147,29 @@ def discover_asup_folders(root: Path) -> list[Path]:
     return sorted(set(folders), key=lambda item: str(item).lower())
 
 
-def report_filename(report: dict) -> Path:
-    cluster = report.get("cluster", {}).get("name") or "autosupport"
-    clean_cluster = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(cluster)).strip("_") or "autosupport"
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    return REPORTS / f"{stamp}_{clean_cluster}_{uuid.uuid4().hex[:8]}.json"
-
-
-def write_json_report(report: dict, source_names: list[str]) -> Path:
-    report["id"] = uuid.uuid4().hex
-    report["savedAt"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    report["sourceNames"] = source_names
-    report["storageMode"] = "json-only"
-    path = report_filename(report)
-    path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    return path
-
-
-def report_summary(path: Path) -> dict:
-    data = json.loads(path.read_text(encoding="utf-8"))
-    return {
-        "file": path.name,
-        "path": str(path),
-        "reportsDir": str(REPORTS),
-        "id": data.get("id"),
-        "cluster": data.get("cluster", {}).get("name", "-"),
-        "generatedAt": data.get("generatedAt", "-"),
-        "savedAt": data.get("savedAt", "-"),
-        "nodes": len(data.get("nodes", [])),
-        "volumes": len(data.get("volumes", [])),
-        "disks": data.get("disks", {}).get("total", 0),
-        "protocols": data.get("cluster", {}).get("protocols", []),
-        "sourceNames": data.get("sourceNames", []),
-    }
-
-
 class Handler(SimpleHTTPRequestHandler):
-    server_version = "NetAppASUPAnalyzer/0.3"
+    server_version = "NetAppASUPAnalyzer/0.4"
 
     def do_GET(self) -> None:
+        try:
+            self.handle_get()
+        except ValueError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+
+    def handle_get(self) -> None:
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
+        if path == "/api/sites":
+            self.send_json(inventory.sites())
+            return
         if path == "/api/reports":
-            self.send_json(self.list_reports())
+            site_id = parse_qs(parsed.query).get("siteId", [None])[0]
+            self.send_json(inventory.reports(site_id))
             return
         if path == "/api/storage":
             ensure_dirs()
-            self.send_json({"reportsDir": str(REPORTS), "reportsCount": len(list(REPORTS.glob("*.json")))})
+            self.send_json({"reportsDir": str(REPORTS), "database": str(inventory.database),
+                            "reportsCount": len(inventory.reports())})
             return
         if path.startswith("/api/reports/"):
             self.send_report(path.rsplit("/", 1)[-1])
@@ -171,14 +186,56 @@ class Handler(SimpleHTTPRequestHandler):
     def do_DELETE(self) -> None:
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
-        if path.startswith("/api/reports/"):
-            self.delete_report(path.rsplit("/", 1)[-1])
-            return
-        self.send_error(HTTPStatus.NOT_FOUND)
+        try:
+            if path.startswith("/api/reports/"):
+                self.delete_report(path.rsplit("/", 1)[-1])
+                return
+            if path.startswith("/api/sites/"):
+                inventory.delete_site(path.rsplit("/", 1)[-1])
+                self.send_json({"sites": inventory.sites()})
+                return
+            self.send_error(HTTPStatus.NOT_FOUND)
+        except ValueError as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+
+    def read_json(self) -> dict:
+        length = int(self.headers.get("Content-Length", "0"))
+        if not 0 < length <= 16384:
+            raise ValueError("요청 크기가 올바르지 않습니다.")
+        data = json.loads(self.rfile.read(length).decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("JSON 객체가 필요합니다.")
+        return data
+
+    def do_PATCH(self) -> None:
+        path = urlparse(self.path).path
+        try:
+            if path.startswith("/api/sites/"):
+                result = inventory.save_site(self.read_json().get("name"), path.rsplit("/", 1)[-1])
+                self.send_json(result)
+                return
+            self.send_error(HTTPStatus.NOT_FOUND)
+        except (ValueError, TypeError) as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
         try:
+            if path == "/api/sites":
+                self.send_json(inventory.save_site(self.read_json().get("name")), HTTPStatus.CREATED)
+                return
+            route = re.fullmatch(r"/api/devices/([a-f0-9]+)/([a-z]+)", path)
+            if route:
+                device_id, action = route.groups()
+                data = self.read_json()
+                if action == "move":
+                    inventory.move_device(device_id, data.get("siteId"))
+                elif action == "link":
+                    inventory.link_devices(device_id, data.get("targetDeviceId"))
+                else:
+                    raise ValueError("지원하지 않는 장비 작업입니다.")
+                self.send_json({"ok": True})
+                return
             if path == "/api/upload":
                 self.handle_upload()
                 return
@@ -219,25 +276,26 @@ class Handler(SimpleHTTPRequestHandler):
                 if target.suffix.lower() in {".7z", ".zip"}:
                     extract_archive(target, extract_root / target.stem)
 
-            folder_upload_roots = [upload_root]
             candidate_folders = discover_asup_folders(extract_root)
             candidate_folders.extend(discover_asup_folders(upload_root))
             if not candidate_folders:
                 raise RuntimeError("AutoSupport folder not found. Upload .7z/.zip files or an extracted folder containing system-info.xml.")
 
-            report = build_report(candidate_folders)
-            report["sourceFolders"] = source_names
-            saved = write_json_report(report, source_names)
-            payload = json.loads(saved.read_text(encoding="utf-8"))
+            reports = build_chassis_reports(candidate_folders)
+            payloads, pruned = inventory.save_reports(reports, None, source_names)
         finally:
             shutil.rmtree(upload_root, ignore_errors=True)
             shutil.rmtree(extract_root, ignore_errors=True)
 
-        summary = report_summary(saved)
+        payload = inventory.report(payloads[0]["id"] + ".json")
+        saved_ids = {item["id"] for item in payloads}
+        summaries_by_id = {item["id"]: item for item in inventory.reports() if item["id"] in saved_ids}
+        summaries = [summaries_by_id[item["id"]] for item in payloads]
+        warnings = [item["routing"]["warning"] for item in payloads if item.get("routing", {}).get("warning")]
         self.send_json({
             "report": payload,
-            "summary": summary,
-            "storage": {"reportsDir": str(REPORTS), "savedFile": str(saved)},
+            "summary": summaries[0], "summaries": summaries, "prunedCount": pruned, "warnings": warnings,
+            "storage": {"reportsDir": str(REPORTS), "database": str(inventory.database)},
         })
 
     def handle_excel_export(self) -> None:
@@ -250,7 +308,8 @@ class Handler(SimpleHTTPRequestHandler):
         data = export_report_xlsx(report)
         cluster = report.get("cluster", {}).get("name") or "autosupport"
         clean_cluster = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(cluster)).strip("_") or "autosupport"
-        filename = f"{clean_cluster}-autosupport-report.xlsx"
+        chassis = re.sub(r"[^A-Za-z0-9_.-]+", "_", report.get("chassisId") or "unknown")
+        filename = f"{clean_cluster}-{chassis}-autosupport-report.xlsx"
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
         self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
@@ -259,32 +318,14 @@ class Handler(SimpleHTTPRequestHandler):
         self.wfile.write(data)
 
     def list_reports(self) -> list[dict]:
-        ensure_dirs()
-        paths = sorted(REPORTS.glob("*.json"), key=lambda item: item.stat().st_mtime, reverse=True)
-        summaries = []
-        for path in paths:
-            try:
-                summaries.append(report_summary(path))
-            except (json.JSONDecodeError, OSError):
-                continue
-        return summaries
+        return inventory.reports()
 
     def delete_report(self, filename: str) -> None:
-        safe = Path(filename).name
-        path = REPORTS / safe
-        if not path.exists() or path.suffix.lower() != ".json":
-            self.send_error(HTTPStatus.NOT_FOUND)
-            return
-        path.unlink()
-        self.send_json({"deleted": safe, "reports": self.list_reports()})
+        inventory.delete_report(filename)
+        self.send_json({"deleted": filename})
 
     def send_report(self, filename: str) -> None:
-        safe = Path(filename).name
-        path = REPORTS / safe
-        if not path.exists() or path.suffix.lower() != ".json":
-            self.send_error(HTTPStatus.NOT_FOUND)
-            return
-        self.serve_file(path, "application/json; charset=utf-8")
+        self.send_json(inventory.report(filename))
 
     def serve_file(self, path: Path, content_type: str | None = None) -> None:
         if not path.exists() or not path.is_file():
@@ -329,4 +370,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    if "--check-runtime" in sys.argv:
+        print(f"Runtime OK: {sys.executable}")
+    else:
+        main()

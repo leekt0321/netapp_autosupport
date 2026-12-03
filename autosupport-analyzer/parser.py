@@ -86,6 +86,50 @@ def first(rows: list[dict[str, Any]]) -> dict[str, Any]:
     return rows[0] if rows else {}
 
 
+def chassis_id_from_text(output: str) -> str:
+    match = re.search(r"^\s*Backplane Serial Number:\s*([^\r\n]+)", output, re.I | re.M)
+    value = match.group(1).strip() if match else ""
+    return valid_chassis_id(value)
+
+
+def valid_chassis_id(value: Any) -> str:
+    # Serial numbers are strings: leading zeroes are significant.
+    value = str(value or "").strip()
+    if value.lower() in {"", "-", "0", "unknown", "n/a", "none", "not available"}:
+        return ""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{2,127}", value) or set(value) == {"0"}:
+        return ""
+    return value.upper()
+
+
+def node_identity(folder: Path) -> dict[str, Any]:
+    sysinfo = first(asup_rows(folder, "system-info.xml"))
+    members = asup_rows(folder, "CLUSTER-INFO.xml")
+    hostname = clean(sysinfo.get("system-hostname"), folder.name)
+    serial = clean(sysinfo.get("system-serial-number") or sysinfo.get("serial-no"), "")
+    own = next((row for row in members if clean(row.get("serialnumber"), "") == serial and serial), {})
+    if not own:
+        own = next((row for row in members if clean(row.get("node"), "") == hostname), {})
+    attrs = {}
+    try:
+        attrs = ET.parse(folder / "system-info.xml").getroot().attrib
+    except (ET.ParseError, OSError):
+        pass
+    chassis = valid_chassis_id(sysinfo.get("backplane-serialno") or sysinfo.get("bp-serial-no"))
+    chassis = chassis or chassis_id_from_text(text_file(folder, "SYSCONFIG-A.txt"))
+    return {
+        "chassisId": chassis,
+        "nodeUuid": clean(own.get("node-uuid") or attrs.get("node_uuid"), ""),
+        "clusterUuid": clean(own.get("cluster-uuid") or attrs.get("cluster_uuid"), ""),
+        "partnerHostname": clean(sysinfo.get("partner-hostname"), ""),
+        "clusterMembers": [
+            {"hostname": clean(row.get("node")), "serial": clean(row.get("serialnumber")),
+             "nodeUuid": clean(row.get("node-uuid"), "")}
+            for row in members
+        ],
+    }
+
+
 def clean(value: Any, fallback: str = "-") -> str:
     if isinstance(value, list):
         value = ", ".join(str(v).strip() for v in value if str(v).strip())
@@ -947,6 +991,195 @@ def ntp_summary(rows: list[dict[str, Any]], cluster_info: dict[str, Any], node_r
     return {"servers": ", ".join(servers) if servers else "-", "timezone": timezone or "-"}
 
 
+NTP_XML_FILES = ("ntp.xml", "ntp-server.xml", "ntp-servers.xml", "cluster-time-service-ntp-server.xml", "clock.xml", "timezone.xml")
+NTP_TEXT_FILES = ("var-etc-ntp-conf.txt", "ntpdc_peer.txt", "ntpdc_sysinfo.txt", "X-HEADER-DATA.TXT")
+
+
+def ntp_host(value: str) -> str:
+    return value.strip().strip("[]").rstrip(".").lower()
+
+
+def asup_collected_at(folder: Path) -> str:
+    header = text_file(folder, "X-HEADER-DATA.TXT")
+    collected = re.search(r"^X-Netapp-asup-generated-on:\s*(.+)$", header, re.I | re.M)
+    value = collected.group(1).strip() if collected else ""
+    if value:
+        try:
+            return datetime.strptime(value, "%a %b %d %H:%M:%S %z %Y").isoformat()
+        except ValueError:
+            pass
+    return value
+
+
+def parse_ntp_node(folder: Path, hostname: str) -> dict[str, Any]:
+    """Separate configured external sources, peers and observed synchronization.
+
+    ntpdc (not ntpq): '*' is the selected peer, '=' is client mode;
+    reach is an octal history register, not a live connectivity test.
+    See https://www.ntp.org/documentation/4.2.8-series/ntpdc/
+    """
+    xml = ntp_summary([row for name in NTP_XML_FILES for row in asup_rows(folder, name)], {}, [])
+    config = text_file(folder, "var-etc-ntp-conf.txt")
+    peer_text = text_file(folder, "ntpdc_peer.txt")
+    system_text = text_file(folder, "ntpdc_sysinfo.txt")
+    configured, configured_peers = [], []
+    config_available = (folder / "var-etc-ntp-conf.txt").is_file()
+    for line in config.splitlines():
+        tokens = line.split("#", 1)[0].split()
+        if len(tokens) < 2 or tokens[0].lower() not in {"server", "pool", "peer"}:
+            continue
+        values = configured_peers if tokens[0].lower() == "peer" else configured
+        if tokens[1] not in values:
+            values.append(tokens[1])
+    if xml["servers"] != "-":
+        configured.extend(value for value in xml["servers"].split(", ") if value not in configured)
+    peers = []
+    for line in peer_text.splitlines():
+        tokens = line.split()
+        if len(tokens) != 8:
+            continue
+        try:
+            stratum, poll = int(tokens[2]), int(tokens[3])
+            reach = int(tokens[4], 8)
+            if not 0 <= reach <= 255 or not 0 <= stratum <= 16:
+                continue
+            delay, offset, dispersion = (float(value) for value in tokens[5:8])
+            if any(not (-1e15 < value < 1e15) for value in (delay, offset, dispersion)):
+                continue
+        except ValueError:
+            continue
+        marker = tokens[0][0] if tokens[0][0] in "*+=-^~.#ox" else ""
+        remote = tokens[0][1:] if marker else tokens[0]
+        role = "server" if ntp_host(remote) in {ntp_host(v) for v in configured} else "peer" if ntp_host(remote) in {ntp_host(v) for v in configured_peers} else "other"
+        peers.append({"remote": remote, "local": tokens[1], "marker": marker, "selected": marker == "*",
+                      "role": role, "stratum": stratum, "pollSeconds": poll, "reach": tokens[4],
+                      "recentResponses": bin(reach).count("1"), "lastPollResponded": bool(reach & 1),
+                      "responding": reach > 0, "delaySeconds": delay, "offsetSeconds": offset,
+                      "dispersionSeconds": dispersion})
+    system = {}
+    for line in system_text.splitlines():
+        if ":" in line:
+            key, value = line.split(":", 1)
+            system[key.strip().lower()] = value.strip()
+    system_peer = system.get("system peer", "")
+    has_system_peer = "system peer" in system
+    valid_system_peer = bool(system_peer and ntp_host(system_peer) not in {"0.0.0.0", "::", "unspecified", "none", "-"})
+    selected = next((peer for peer in peers if peer["selected"]), None)
+    selected_source = system_peer if valid_system_peer else selected["remote"] if selected and not has_system_peer else ""
+    try:
+        system_stratum = int(system.get("stratum", ""))
+    except ValueError:
+        system_stratum = None
+    leap = system.get("leap indicator", "")
+    if leap in {"11", "3"} or (system_stratum is not None and system_stratum >= 16):
+        status = "unsynchronized"
+    elif has_system_peer and not valid_system_peer:
+        status = "conflict" if selected else "no-source"
+    elif valid_system_peer and selected and ntp_host(system_peer) != ntp_host(selected["remote"]):
+        status = "conflict"
+    elif valid_system_peer and system_stratum is not None and 1 <= system_stratum < 16 and leap in {"00", "01", "10", "0", "1", "2"} and system.get("reference time") != "(no time)":
+        status = "synchronized"
+    elif selected and selected["responding"] and 0 < selected["stratum"] < 16 and not has_system_peer:
+        status = "synchronized"
+    else:
+        status = "unknown"
+    external = [peer for peer in peers if peer["role"] == "server"]
+    if configured and selected_source and ntp_host(selected_source) in {ntp_host(value) for value in configured} and status == "synchronized":
+        external_status = "selected"
+    elif any(peer["responding"] for peer in external):
+        external_status = "responding"
+    elif configured and all(any(ntp_host(peer["remote"]) == ntp_host(server) for peer in external) for server in configured):
+        external_status = "no-response"
+    elif not configured and config_available:
+        external_status = "not-configured"
+    else:
+        external_status = "unknown"
+    return {"node": hostname, "configuredServers": configured, "configuredPeers": configured_peers,
+            "timezone": xml["timezone"], "selectedSource": selected_source, "syncStatus": status,
+            "externalStatus": external_status, "systemStratum": system_stratum, "leapIndicator": leap,
+            "referenceTime": system.get("reference time", ""), "collectedAt": asup_collected_at(folder),
+            "peers": peers, "sources": [name for name in (*NTP_TEXT_FILES[:3], *NTP_XML_FILES) if (folder / name).is_file()],
+            "raw": {"config": config, "peers": peer_text, "system": system_text}}
+
+
+def summarize_ntp_nodes(nodes: list[dict[str, Any]], fallback: dict | None = None) -> dict[str, Any]:
+    fallback = fallback or {}
+    records = []
+    for node in nodes:
+        record = dict(node.get("ntp") or {"node": node.get("hostname", "-"), "configuredServers": [],
+                      "peers": [], "selectedSource": "", "syncStatus": "unknown", "externalStatus": "unknown"})
+        record["carriedForward"] = bool(node.get("carriedForward"))
+        record["lastSeenAt"] = node.get("lastSeenAt", "")
+        records.append(record)
+    servers = sorted({value for record in records for value in record.get("configuredServers", [])})
+    timezone = next((record["timezone"] for record in records if record.get("timezone") not in {None, "", "-"}), fallback.get("timezone", "-"))
+    return {"servers": ", ".join(servers) if servers else fallback.get("servers", "-"),
+            "timezone": timezone, "nodes": records, "evidenceVersion": 1}
+
+
+def snmp_boolean(value: Any) -> bool | None:
+    value = str(value if value is not None else "").strip().lower()
+    if value in {"on", "true", "enabled", "1"}:
+        return True
+    if value in {"off", "false", "disabled", "0"}:
+        return False
+    return None
+
+
+def parse_snmp_node(folder: Path, hostname: str) -> dict[str, Any]:
+    """Configuration evidence only. Agent enabled != verified polling or delivery.
+
+    snmp-config.init controls traps, not the overall agent. Community strings
+    are credentials: retain their count only, never the values or raw XML.
+    """
+    rows = asup_rows(folder, "snmp-config.xml")
+    states, trap_states, authtrap_states = set(), set(), set()
+    communities, hosts = set(), set()
+    evidence = []
+    for match in re.finditer(r"^\s*snmp\.enable\s+(\S+)", text_file(folder, "OPTIONS.txt"), re.I | re.M):
+        value = snmp_boolean(match.group(1))
+        if value is not None:
+            states.add(value)
+            evidence.append({"source": "OPTIONS.txt", "field": "snmp.enable", "value": "on" if value else "off"})
+    for row in rows:
+        for field in ("is-enabled", "snmp-enabled", "snmp-enable"):
+            value = snmp_boolean(row.get(field))
+            if value is not None:
+                states.add(value)
+                evidence.append({"source": "snmp-config.xml", "field": field, "value": value})
+        for field, target in (("init", trap_states), ("authtrap", authtrap_states)):
+            value = snmp_boolean(row.get(field))
+            if value is not None:
+                target.add(value)
+                evidence.append({"source": "snmp-config.xml", "field": field, "value": value})
+        communities.update(value for value in as_list(row.get("community")) if value != "-")
+        hosts.update(value for value in as_list(row.get("traphost") or row.get("traphosts")) if value != "-")
+    enabled = next(iter(states)) if len(states) == 1 else None
+    traps_enabled = next(iter(trap_states)) if len(trap_states) == 1 else None
+    status = "conflict" if len(states) > 1 else "disabled" if enabled is False else "enabled-unverified" if enabled is True else "unknown"
+    trap_status = "disabled" if enabled is False or traps_enabled is False else "configured-unverified" if enabled is True and traps_enabled is True and hosts else "no-destination" if traps_enabled is True and rows and not hosts else "unknown"
+    return {"node": hostname, "serviceEnabled": enabled, "usageStatus": status,
+            "trapsEnabled": traps_enabled, "trapStatus": trap_status,
+            "authenticationTrapsEnabled": next(iter(authtrap_states)) if len(authtrap_states) == 1 else None,
+            "communityCount": len(communities) if rows else None, "trapHosts": sorted(hosts),
+            "collectedAt": asup_collected_at(folder), "activityVerified": False,
+            "sources": sorted({item["source"] for item in evidence} | ({"snmp-config.xml"} if rows else set())),
+            "evidence": evidence}
+
+
+def summarize_snmp_nodes(nodes: list[dict[str, Any]]) -> dict[str, Any]:
+    records = []
+    for node in nodes:
+        record = dict(node.get("snmp") or {"node": node.get("hostname", "-"), "serviceEnabled": None,
+                      "usageStatus": "unknown", "trapsEnabled": None, "trapStatus": "unknown", "communityCount": None,
+                      "trapHosts": [], "activityVerified": False, "sources": [], "evidence": []})
+        record.update({"carriedForward": bool(node.get("carriedForward")), "lastSeenAt": node.get("lastSeenAt", "")})
+        records.append(record)
+    return {"nodes": records, "enabledNodes": sum(row.get("serviceEnabled") is True for row in records),
+            "disabledNodes": sum(row.get("serviceEnabled") is False for row in records),
+            "unknownNodes": sum(row.get("serviceEnabled") is None for row in records), "evidenceVersion": 1}
+
+
 def fcp_rate_label(value: Any) -> str:
     rate = clean(value, "")
     if not rate:
@@ -1246,6 +1479,7 @@ def build_report(folders: list[Path]) -> dict[str, Any]:
 
     for folder in folders:
         sysinfo = first(asup_rows(folder, "system-info.xml"))
+        identity = node_identity(folder)
         cluster_info = first(asup_rows(folder, "CLUSTER-INFO.xml"))
         sysconfig_a = text_file(folder, "SYSCONFIG-A.txt")
         sysconfig_ca = text_file(folder, "SYSCONFIG-AC.txt")
@@ -1279,6 +1513,9 @@ def build_report(folders: list[Path]) -> dict[str, Any]:
                 "sysconfigA": sysconfig_a or "sysconfig -a output not found",
                 "sysconfigCa": sysconfig_ca or "sysconfig -ca output not found",
                 "clusterName": clean(cluster_info.get("cluster-name")),
+                "ntp": parse_ntp_node(folder, node_name),
+                "snmp": parse_snmp_node(folder, node_name),
+                **{key: value for key, value in identity.items() if key != "clusterMembers"},
             }
         )
 
@@ -1467,7 +1704,7 @@ def build_report(folders: list[Path]) -> dict[str, Any]:
     cluster_info = first(all_rows["CLUSTER-INFO.xml"])
     lif_gateways = build_gateway_lookup(route_rows)
     autosupport = autosupport_summary(autosupport_rows, node_reports)
-    ntp = ntp_summary(ntp_rows, cluster_info, node_reports)
+    ntp = summarize_ntp_nodes(node_reports, ntp_summary(ntp_rows, cluster_info, node_reports))
     policy_by_owner, policy_by_name = build_policy_indexes(policies)
     sm_policy_by_owner, sm_policy_by_name = build_snapmirror_policy_indexes(snapmirror_policies)
     lif_ports = Counter(clean(l.get("curr_node"), "") + "/" + clean(l.get("curr_port"), "") for l in lifs)
@@ -2264,6 +2501,7 @@ def build_report(folders: list[Path]) -> dict[str, Any]:
         "sourceFolders": [str(f) for f in folders],
         "cluster": {
             "name": cluster_name,
+            "uuid": next((n["clusterUuid"] for n in node_reports if n.get("clusterUuid")), ""),
             "ontap": next((n["ontap"] for n in node_reports if n["ontap"] != "-"), "-"),
             "protocols": sorted(protocols) or ["없음"],
             "management": management,
@@ -2272,6 +2510,7 @@ def build_report(folders: list[Path]) -> dict[str, Any]:
         },
         "autosupport": autosupport,
         "ntp": ntp,
+        "snmp": summarize_snmp_nodes(node_reports),
         "nodes": node_reports,
         "shelves": shelf_report,
         "disks": {"total": disk_total, "summary": disk_summary},

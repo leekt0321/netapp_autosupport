@@ -1,6 +1,14 @@
-let report = normalizeReport(window.REPORT_DATA || {});
+let report = normalizeReport({});
 let serverAvailable = false;
 const tableState = {};
+let sites = [];
+let savedReports = [];
+let selectedSiteId = "unassigned";
+try { selectedSiteId = localStorage.getItem("asup.siteId") || "unassigned"; } catch {}
+let libraryRequest = 0;
+let editingSiteId = null;
+let deviceAction = null;
+let reportRequest = 0;
 
 const $ = (selector) => document.querySelector(selector);
 
@@ -62,6 +70,7 @@ function normalizeReport(data) {
   data.sysconfigSlots ||= [];
   data.autosupport ||= { status: data.cluster.autosupport || "-", nodes: [] };
   data.ntp ||= data.cluster.ntp || { servers: "-", timezone: "-" };
+  data.snmp ||= { nodes: [], enabledNodes: 0, disabledNodes: 0, unknownNodes: 0 };
   data.sourceFolders ||= [];
   data.generatedAt ||= "-";
   return data;
@@ -194,11 +203,11 @@ function ensureTableTools(target, columns, rows, visibleRows, searchable) {
     `;
     tools.querySelector("select").addEventListener("change", (event) => {
       tableState[id].searchIndex = event.target.value;
-      renderTables();
+      if (id === "comparisonTable") renderComparison(); else renderTables();
     });
     tools.querySelector("input").addEventListener("input", (event) => {
       tableState[id].query = event.target.value;
-      renderTables();
+      if (id === "comparisonTable") renderComparison(); else renderTables();
     });
   }
 
@@ -296,7 +305,7 @@ function table(selector, columns, rows, empty = "없음", options = {}) {
         state.sortIndex = nextIndex;
         state.direction = "asc";
       }
-      renderTables();
+      if (id === "comparisonTable") renderComparison(); else renderTables();
     });
   });
 }
@@ -309,7 +318,8 @@ function renderMetrics() {
     ["ONTAP", ontapShort],
     ["SP Firmware", spFirmware],
     ["AutoSupport", report.autosupport?.status || report.cluster.autosupport || "-"],
-    ["NTP", `${report.ntp?.servers || report.cluster.ntp?.servers || "-"} / ${report.ntp?.timezone || report.cluster.ntp?.timezone || "-"}`],
+    ["NTP 설정", `${report.ntp?.servers || report.cluster.ntp?.servers || "-"} / ${report.ntp?.timezone || report.cluster.ntp?.timezone || "-"}`],
+    ["SNMP 서비스", `활성 ${report.snmp.enabledNodes || 0} / 비활성 ${report.snmp.disabledNodes || 0} / 미확인 ${report.snmp.unknownNodes || 0}`],
     ["Nodes", report.nodes.length],
     ["Protocols", report.cluster.protocols.join(", ")],
     ["Shelves", report.shelves.length],
@@ -324,6 +334,61 @@ function renderMetrics() {
     .join("");
 }
 
+const ntpSyncLabels = { synchronized: "동기화 중", unsynchronized: "동기화 안 됨", "no-source": "선택된 시간원 없음", conflict: "수집 상태 상충", unknown: "확인 불가" };
+const ntpExternalLabels = { selected: "외부 서버 직접 선택", responding: "최근 응답 있음 · 직접 선택 아님", "no-response": "최근 응답 기록 없음", "not-configured": "설정된 서버 없음", unknown: "확인 불가" };
+
+function renderNtp() {
+  const ntp = report.ntp || {};
+  const nodes = ntp.nodes || [];
+  const unknown = nodes.filter((node) => node.syncStatus === "unknown").length;
+  $("#ntpSummaryLine").textContent = report.id ? `설정 서버: ${ntp.servers || "-"} / Timezone: ${ntp.timezone || "-"}${unknown ? " · 상태 원문이 없는 노드는 확인 불가로 표시합니다. 새 ASUP를 업로드하면 다시 분석합니다." : ""}` : "장비 리포트를 선택하세요.";
+  table("#ntpNodeTable", [
+    { label: "노드", value: (row) => `${row.node}${row.carriedForward ? " (이전 정보 유지)" : ""}` },
+    { label: "설정 서버", value: (row) => row.configuredServers?.join(", ") || "미수집 또는 미설정" },
+    { label: "선택된 시간원", value: (row) => row.selectedSource || "-" },
+    { label: "동기화 상태", value: (row) => ntpSyncLabels[row.syncStatus] || "확인 불가" },
+    { label: "설정 서버 사용·응답", value: (row) => ntpExternalLabels[row.externalStatus] || "확인 불가" },
+    { label: "ASUP 수집 시각", value: (row) => displayTime(row.collectedAt) },
+  ], nodes, "NTP 상태 정보가 없습니다. 원본 ASUP를 다시 업로드하세요.", { searchable: true });
+  const peers = nodes.flatMap((node) => (node.peers || []).map((peer) => ({ ...peer, node: node.node, carriedForward: node.carriedForward })));
+  table("#ntpPeerTable", [
+    { label: "노드", value: (row) => `${row.node}${row.carriedForward ? " (이전 정보 유지)" : ""}` },
+    { label: "시간원", value: "remote" },
+    { label: "구분", value: (row) => ({ server: "설정 서버", peer: "설정 피어", other: "기타" }[row.role] || "기타") },
+    { label: "선택 표시", value: (row) => row.selected ? "선택 (*)" : "미선택" },
+    { label: "최근 응답", value: (row) => `${row.recentResponses}/8회 (reach ${row.reach})` },
+    { label: "최근 폴링", value: (row) => row.lastPollResponded ? "응답 있음" : "응답 없음" },
+    { label: "Stratum", value: "stratum" },
+    { label: "Offset (초)", value: "offsetSeconds" },
+    { label: "Delay (초)", value: "delaySeconds" },
+  ], peers, "응답 상태 로그가 없어 실제 사용 여부를 판정할 수 없습니다.", { searchable: true });
+  $("#ntpRaw").innerHTML = nodes.filter((node) => node.raw && Object.values(node.raw).some(Boolean)).map((node) => `<details><summary>${escapeHtml(node.node)}</summary>${Object.entries(node.raw).filter(([, value]) => value).map(([name, value]) => `<h4>${escapeHtml(name)}</h4><pre>${escapeHtml(value)}</pre>`).join("")}</details>`).join("");
+}
+
+const snmpUsageLabels = { disabled: "서비스 비활성", "enabled-unverified": "활성화됨 · 실제 통신 미확인", conflict: "활성 설정 상충", unknown: "확인 불가" };
+const snmpTrapLabels = { disabled: "서비스 또는 트랩 비활성", "configured-unverified": "전송 설정됨 · 성공 미확인", "no-destination": "트랩 대상 없음", unknown: "확인 불가" };
+
+function renderSnmp() {
+  const nodes = report.snmp?.nodes || [];
+  const flag = (value) => value === true ? "활성" : value === false ? "비활성" : "확인 불가";
+  $("#snmpSummaryLine").textContent = report.id ? "snmp.enable로 서비스 활성 여부를 확인합니다. 트랩 설정(init)은 별도로 표시하며, 활성화된 서비스의 실제 폴링·응답 여부는 추가 통신 증거가 필요합니다." : "장비 리포트를 선택하세요.";
+  table("#snmpNodeTable", [
+    { label: "노드", value: (row) => `${row.node}${row.carriedForward ? " (이전 정보 유지)" : ""}` },
+    { label: "SNMP 서비스", value: (row) => flag(row.serviceEnabled) },
+    { label: "사용 판정", value: (row) => snmpUsageLabels[row.usageStatus] || "확인 불가" },
+    { label: "트랩 활성 설정", value: (row) => flag(row.trapsEnabled) },
+    { label: "트랩 대상", value: (row) => row.trapHosts?.join(", ") || "-" },
+    { label: "트랩 전송 판정", value: (row) => snmpTrapLabels[row.trapStatus] || "확인 불가" },
+    { label: "Community 수", value: (row) => row.communityCount ?? "미수집" },
+    { label: "ASUP 수집 시각", value: (row) => displayTime(row.collectedAt) },
+  ], nodes, "SNMP 정보가 없습니다. ASUP를 다시 업로드하면 확인합니다.", { searchable: true });
+  const evidence = nodes.flatMap((node) => (node.evidence || []).map((item) => ({ ...item, node: node.node })));
+  table("#snmpEvidenceTable", [
+    { label: "노드", value: "node" }, { label: "출처", value: "source" },
+    { label: "항목", value: "field" }, { label: "수집 값", value: (row) => String(row.value) },
+  ], evidence, "판정에 사용할 원문이 없습니다. 설정을 추측하지 않습니다.");
+}
+
 function renderNodes() {
   const clusterIp = report.cluster.management.cluster.map((item) => `${item.ip} (${item.lif})`).join(", ") || "-";
   $("#nodeCards").innerHTML = report.nodes
@@ -336,6 +401,7 @@ function renderNodes() {
             ${badge(node.spStatus, node.spStatus === "online" ? "good" : "warn")}
           </div>
           <dl class="facts">
+            <div><dt>Chassis ID</dt><dd>${escapeHtml(node.chassisId || report.chassisId || "식별 정보 없음")}</dd></div>
             <div><dt>Serial</dt><dd>${escapeHtml(node.serial)}</dd></div>
             <div><dt>Model</dt><dd>${escapeHtml(node.model)}</dd></div>
             <div><dt>System ID</dt><dd>${escapeHtml(node.systemId)}</dd></div>
@@ -344,6 +410,7 @@ function renderNodes() {
             <div><dt>SP IP</dt><dd>${escapeHtml(node.spIp)}</dd></div>
             <div><dt>SP Type</dt><dd>${escapeHtml(node.spType || "-")}</dd></div>
             <div><dt>SP Firmware</dt><dd>${escapeHtml(node.spFirmware || "-")}</dd></div>
+            <div><dt>마지막 반영</dt><dd>${escapeHtml(displayTime(node.lastSeenAt))} ${node.carriedForward ? badge("이번 업로드에 미포함", "warn") : ""}</dd></div>
           </dl>
         </article>
       `;
@@ -372,6 +439,8 @@ function renderShelves() {
 }
 
 function renderTables() {
+  renderNtp();
+  renderSnmp();
   table("#diskTable", [
     { label: "Disk Type", value: "type" },
     { label: "Model", value: "model" },
@@ -695,13 +764,42 @@ function renderRaw() {
 
 function renderReport() {
   report = normalizeReport(report);
-  $("#clusterTitle").textContent = `${report.cluster.name} 구성 리포트`;
-  $("#sourceLine").textContent = `${report.generatedAt} 기준 / ${report.sourceFolders.length}개 AutoSupport 폴더 분석`;
+  $("#clusterTitle").textContent = report.id ? `${report.cluster.name} · ${report.chassisId || "샤시 식별 확인 필요"}` : "고객사별 장비 구성 리포트";
+  $("#sourceLine").textContent = report.id ? `${report.siteName || "미분류"} / 저장 ${displayTime(report.savedAt)} / 분석 ${report.generatedAt}` : "사이트를 선택하고 ASUP 파일을 업로드하거나 저장된 장비를 여세요.";
+  $("#excelExportButton").disabled = !report.id;
+  $("#exportButton").disabled = !report.id;
+  renderComparison();
   renderMetrics();
   renderNodes();
   renderShelves();
   renderTables();
   renderRaw();
+}
+
+function displayTime(value) {
+  if (!value || value === "-") return "-";
+  const date = new Date(value.includes("T") ? value : value.replace(" ", "T"));
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString("ko-KR");
+}
+
+function renderComparison() {
+  const comparison = report.comparison || {};
+  $("#comparisonSummary").textContent = comparison.message || "장비 리포트를 선택하세요.";
+  $("#deviceIdentityLine").textContent = report.id ? `${report.siteName || "미분류"} / Chassis ID: ${report.chassisId || "없음 — 자동 병합하지 않은 장비"} / Cluster UUID: ${report.cluster.uuid || "이전 리포트에 미저장"}` : "";
+  $("#reportScopeLine").textContent = [report.scopeNote, report.nodes.some((node) => node.carriedForward) ? "미업로드 노드는 이전 정보를 유지하며 각 카드에 마지막 반영 시점을 표시합니다." : ""].filter(Boolean).join(" ");
+  $("#previousReportButton").hidden = !comparison.previousFile;
+  table("#comparisonTable", [
+    { label: "구분", value: "section" },
+    { label: "항목", value: "item" },
+    { label: "판정", value: "kind" },
+    { label: "이전", value: (row) => changeValue(row.before), html: true },
+    { label: "현재", value: (row) => changeValue(row.after), html: true },
+  ], comparison.changes || [], report.id ? "비교할 변경 사항이 없습니다." : "리포트를 선택하면 직전 이력과 비교합니다.", { searchable: true });
+}
+
+function changeValue(value) {
+  if (value && typeof value === "object") return `<details><summary>구성 보기</summary><pre class="change-value">${escapeHtml(JSON.stringify(value, null, 2))}</pre></details>`;
+  return `<span class="change-value">${escapeHtml(value)}</span>`;
 }
 
 async function fetchJson(url, options) {
@@ -712,56 +810,130 @@ async function fetchJson(url, options) {
 }
 
 async function loadReports() {
+  const request = ++libraryRequest;
   const library = $("#reportLibrary");
   const storageLine = $("#storagePathLine");
   try {
-    const [reports, storage] = await Promise.all([fetchJson("api/reports"), fetchJson("api/storage")]);
+    const [siteList, storage] = await Promise.all([fetchJson("api/sites"), fetchJson("api/storage")]);
+    if (request !== libraryRequest) return;
+    sites = siteList;
+    if (!sites.some((site) => site.id === selectedSiteId)) selectedSiteId = "unassigned";
+    const siteId = selectedSiteId;
+    const reports = await fetchJson(`api/reports?siteId=${encodeURIComponent(siteId)}`);
+    if (request !== libraryRequest || selectedSiteId !== siteId) return;
+    savedReports = reports;
     serverAvailable = true;
-    storageLine.textContent = `저장 위치: ${storage.reportsDir}`;
-    $("#uploadStatus").textContent = "서버 연결됨. .7z/.zip 또는 압축 해제 폴더를 업로드할 수 있습니다.";
-    if (!reports.length) {
-      library.innerHTML = `<div class="empty-state compact">저장된 JSON 리포트 없음</div>`;
-      return;
+    $("#siteSelect").innerHTML = sites.map((site) => `<option value="${escapeHtml(site.id)}">${escapeHtml(site.name)} (${site.devices}대)</option>`).join("");
+    $("#siteSelect").value = siteId;
+    $("#renameSiteButton").disabled = siteId === "unassigned";
+    $("#deleteSiteButton").disabled = siteId === "unassigned";
+    const site = sites.find((item) => item.id === siteId);
+    $("#siteSummary").textContent = `${site.devices}대 / ${site.reports}개 이력 · 현재 조회: ${site.name}`;
+    storageLine.textContent = `장비별 최신본 + 이전 10개 보관 / 저장 위치: ${storage.reportsDir}`;
+    const groups = new Map();
+    for (const item of reports) {
+      if (!groups.has(item.deviceId)) groups.set(item.deviceId, []);
+      groups.get(item.deviceId).push(item);
     }
-    library.innerHTML = reports
-      .map((item) => `
-        <div class="report-row" data-file="${escapeHtml(item.file)}">
-          <button class="report-item" type="button" data-file="${escapeHtml(item.file)}">
-            <strong>${escapeHtml(item.cluster)}</strong>
-            <span>${escapeHtml(item.savedAt)}</span>
-            <small>${escapeHtml(item.nodes)} nodes / ${escapeHtml(item.volumes)} volumes / ${escapeHtml(item.disks)} disks</small>
-            <small class="file-path">${escapeHtml(item.path)}</small>
-          </button>
-          <button class="icon-button icon-button--danger report-delete" type="button" title="리포트 삭제" aria-label="${escapeHtml(item.cluster)} 리포트 삭제" data-file="${escapeHtml(item.file)}" data-cluster="${escapeHtml(item.cluster)}">삭제</button>
+    library.innerHTML = [...groups.entries()].map(([deviceId, history]) => {
+      const latest = history[0];
+      return `<article data-device="${escapeHtml(deviceId)}" class="device-card ${report.deviceId === deviceId ? "is-selected" : ""}">
+        <strong>${escapeHtml(latest.cluster)} · ${escapeHtml(latest.chassisId || "Chassis ID 확인 필요")}</strong>
+        <p class="subtle">${escapeHtml(latest.hostnames.join(", "))}</p>
+        ${latest.identityMissing ? badge("식별 정보 없음 · 자동 병합 제외", "warn") : ""}
+        ${latest.carriedNodes.length ? `<p>${badge(`미업로드 노드: ${latest.carriedNodes.join(", ")}`, "warn")}</p>` : ""}
+        ${reportRow(latest, "최신")}
+        <details><summary>이전 이력 ${history.length - 1}개 / 최대 10개</summary>${history.slice(1).map((item) => reportRow(item, "이전")).join("") || '<p class="subtle">이전 이력이 없습니다.</p>'}</details>
+        <div class="device-actions">
+          <button class="button device-move" type="button" data-device="${escapeHtml(deviceId)}">사이트 이동</button>
+          <button class="button device-link" type="button" data-device="${escapeHtml(deviceId)}">기존 장비와 이력 연결</button>
         </div>
-      `)
-      .join("");
+      </article>`;
+    }).join("") || '<div class="empty-state compact">이 사이트에 저장된 장비가 없습니다.</div>';
     library.querySelectorAll(".report-item").forEach((item) => {
       item.addEventListener("click", async () => {
-        report = normalizeReport(await fetchJson(`api/reports/${encodeURIComponent(item.dataset.file)}`));
-        renderReport();
+        try { await openReport(item.dataset.file); }
+        catch (error) { $("#uploadStatus").textContent = `리포트 열기 실패: ${error.message}`; }
       });
     });
     library.querySelectorAll(".report-delete").forEach((item) => {
       item.addEventListener("click", async () => deleteSavedReport(item.dataset.file, item.dataset.cluster));
     });
-  } catch {
+    library.querySelectorAll(".device-move").forEach((item) => item.addEventListener("click", () => openDeviceDialog(item.dataset.device, "move")));
+    library.querySelectorAll(".device-link").forEach((item) => item.addEventListener("click", () => openDeviceDialog(item.dataset.device, "link")));
+    if (!reports.some((item) => item.id === report.id)) {
+      if (reports.length) await openReport(reports[0].file);
+      else { report = normalizeReport({}); renderReport(); }
+    } else {
+      report.siteName = site.name;
+      renderReport();
+    }
+  } catch (error) {
+    if (request !== libraryRequest) return;
     serverAvailable = false;
     storageLine.textContent = "저장 위치: 로컬 서버 실행 후 확인 가능";
-    library.innerHTML = `<div class="empty-state compact">정적 보기 모드입니다. 업로드를 쓰려면 server.py를 실행하세요.</div>`;
+    library.innerHTML = `<div class="empty-state compact">서버 연결 실패: ${escapeHtml(error.message)}<br>server.py 실행 상태를 확인하세요.</div>`;
   }
+}
+
+function reportRow(item, label) {
+  return `<div class="report-row">
+    <button class="report-item" type="button" data-file="${escapeHtml(item.file)}">
+      <strong>${label} · ${escapeHtml(displayTime(item.savedAt))}</strong>
+      <small>${escapeHtml(item.nodes)} nodes / ${escapeHtml(item.volumes)} volumes / ${escapeHtml(item.disks)} disks</small>
+    </button>
+    <button class="icon-button icon-button--danger report-delete" type="button" aria-label="${escapeHtml(item.cluster)} ${label} 리포트 삭제" data-file="${escapeHtml(item.file)}" data-cluster="${escapeHtml(item.cluster)}">삭제</button>
+  </div>`;
+}
+
+async function openReport(filename) {
+  const request = ++reportRequest;
+  const siteId = selectedSiteId;
+  const data = await fetchJson(`api/reports/${encodeURIComponent(filename)}`);
+  if (request !== reportRequest || siteId !== selectedSiteId || data.siteId !== selectedSiteId) return;
+  report = normalizeReport(data);
+  Object.keys(tableState).forEach((key) => delete tableState[key]);
+  renderReport();
+  document.querySelectorAll(".device-card").forEach((card) => card.classList.toggle("is-selected", card.dataset.device === data.deviceId));
+}
+
+function openSiteDialog(edit = false) {
+  editingSiteId = edit ? selectedSiteId : null;
+  $("#siteDialogTitle").textContent = edit ? "사이트 이름 수정" : "사이트 추가";
+  $("#siteNameInput").value = edit ? sites.find((site) => site.id === selectedSiteId)?.name || "" : "";
+  $("#siteDialogError").textContent = "";
+  $("#siteDialog").showModal();
+  $("#siteNameInput").focus();
+}
+
+async function openDeviceDialog(deviceId, action) {
+  deviceAction = { deviceId, action };
+  $("#deviceDialogTitle").textContent = action === "move" ? "장비 및 전체 이력 이동" : "기존 장비와 이력 연결";
+  $("#deviceDialogDescription").textContent = action === "move" ? "이 장비의 모든 이력을 선택한 고객사로 이동합니다." : "같은 장비인지 확인하세요. 모든 이력을 연결 대상의 사이트로 합칩니다. 샤시 교체·식별 정보 누락·미분류 이력 배정에 사용하며, 합친 후 최신본과 이전 10개를 남기고 오래된 이력은 삭제합니다.";
+  $("#deviceTargetLabel").textContent = action === "move" ? "대상 사이트" : "연결할 기존 장비";
+  let candidates = savedReports;
+  if (action === "link") {
+    try { candidates = await fetchJson("api/reports"); }
+    catch (error) { $("#uploadStatus").textContent = error.message; return; }
+  }
+  const devices = [...new Map(candidates.filter((item) => item.deviceId !== deviceId).map((item) => [item.deviceId, item])).values()];
+  const options = action === "move" ? sites.filter((site) => site.id !== selectedSiteId).map((site) => [site.id, site.name]) : devices.map((item) => [item.deviceId, `${sites.find((site) => site.id === item.siteId)?.name || "미분류"} / ${item.cluster} / ${item.chassisId || "식별 정보 없음"} / ${item.hostnames.join(", ")}`]);
+  $("#deviceTargetSelect").innerHTML = '<option value="" disabled selected>대상을 선택하세요</option>' + options.map(([id, label]) => `<option value="${escapeHtml(id)}">${escapeHtml(label)}</option>`).join("");
+  $("#deviceDialogError").textContent = options.length ? "" : "선택 가능한 대상이 없습니다. 사이트를 추가하거나 연결할 장비를 먼저 등록하세요.";
+  $("#deviceForm button[type=submit]").disabled = !options.length;
+  $("#deviceDialog").showModal();
 }
 
 async function deleteSavedReport(filename, cluster) {
   if (!serverAvailable || !filename) return;
-  const confirmed = window.confirm(`${cluster || filename} 리포트를 삭제할까요? JSON 파일이 reports 폴더에서 제거됩니다.`);
+  const confirmed = window.confirm(`${cluster || filename}의 선택한 이력을 삭제할까요? 삭제된 이력은 되돌릴 수 없습니다.`);
   if (!confirmed) return;
   try {
     await fetchJson(`api/reports/${encodeURIComponent(filename)}`, { method: "DELETE" });
     $("#uploadStatus").textContent = `삭제 완료: ${cluster || filename}`;
     await loadReports();
   } catch (error) {
-    $("#uploadStatus").textContent = `분석 실패: ${error.message}`;
+    $("#uploadStatus").textContent = `삭제 실패: ${error.message}`;
   }
 }
 
@@ -771,7 +943,6 @@ async function uploadFiles(event) {
     $("#uploadStatus").textContent = "먼저 로컬 서버로 접속하세요: python server.py";
     return;
   }
-
   const archives = Array.from($("#archiveInput").files || []);
   const folderFiles = Array.from($("#folderInput").files || []);
   if (!archives.length && !folderFiles.length) {
@@ -784,19 +955,29 @@ async function uploadFiles(event) {
   folderFiles.forEach((file) => formData.append("files", file, file.webkitRelativePath || file.name));
 
   $("#uploadButton").disabled = true;
-  $("#uploadStatus").textContent = "업로드 및 분석 중입니다. 원본은 분석 후 자동 정리됩니다.";
+  $("#siteSelect").disabled = true;
+  $("#uploadStatus").textContent = "업로드 및 분석 중입니다. Chassis ID로 소속 사이트를 자동으로 찾습니다.";
   try {
     const payload = await fetchJson("api/upload", { method: "POST", body: formData });
+    selectedSiteId = payload.report.siteId;
+    try { localStorage.setItem("asup.siteId", selectedSiteId); } catch {}
     report = normalizeReport(payload.report);
     renderReport();
     await loadReports();
-    $("#uploadStatus").textContent = `저장 완료: ${payload.summary.cluster} / ${payload.storage.savedFile}`;
-    $("#storagePathLine").textContent = `저장 위치: ${payload.storage.reportsDir}`;
+    const destinations = new Map();
+    for (const item of payload.summaries) {
+      const destination = destinations.get(item.siteId) || { name: item.siteName, count: 0 };
+      destination.count++;
+      destinations.set(item.siteId, destination);
+    }
+    const saved = [...destinations.values()].map((item) => `${item.name} ${item.count}대`).join(", ");
+    $("#uploadStatus").textContent = `자동 분류 저장 완료: ${saved}${payload.prunedCount ? ` / 오래된 이력 ${payload.prunedCount}개 자동 삭제` : ""}${payload.warnings?.length ? ` / ${payload.warnings.join(" / ")}` : ""}`;
     $("#uploadForm").reset();
   } catch (error) {
     $("#uploadStatus").textContent = `분석 실패: ${error.message}`;
   } finally {
     $("#uploadButton").disabled = false;
+    $("#siteSelect").disabled = false;
   }
 }
 
@@ -815,7 +996,7 @@ function wireInteractions() {
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
     anchor.href = url;
-    anchor.download = `${report.cluster.name || "autosupport"}-report.json`;
+      anchor.download = `${report.cluster.name || "autosupport"}-${report.chassisId || "unknown"}-report.json`;
     anchor.click();
     URL.revokeObjectURL(url);
   });
@@ -839,7 +1020,7 @@ function wireInteractions() {
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
       anchor.href = url;
-      anchor.download = `${report.cluster.name || "autosupport"}-autosupport-report.xlsx`;
+      anchor.download = `${report.cluster.name || "autosupport"}-${report.chassisId || "unknown"}-autosupport-report.xlsx`;
       anchor.click();
       URL.revokeObjectURL(url);
       $("#uploadStatus").textContent = "Excel 파일 생성 완료";
@@ -849,6 +1030,66 @@ function wireInteractions() {
   });
   $("#uploadForm").addEventListener("submit", uploadFiles);
   $("#refreshReportsButton").addEventListener("click", loadReports);
+  $("#siteSelect").addEventListener("change", async (event) => {
+    selectedSiteId = event.target.value;
+    try { localStorage.setItem("asup.siteId", selectedSiteId); } catch {}
+    report = normalizeReport({});
+    renderReport();
+    await loadReports();
+  });
+  $("#createSiteButton").addEventListener("click", () => openSiteDialog());
+  $("#renameSiteButton").addEventListener("click", () => openSiteDialog(true));
+  document.querySelectorAll("[data-close-dialog]").forEach((button) => button.addEventListener("click", () => $(`#${button.dataset.closeDialog}`).close()));
+  $("#siteForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const button = $("#siteForm button[type=submit]");
+    button.disabled = true;
+    try {
+      const result = await fetchJson(editingSiteId ? `api/sites/${editingSiteId}` : "api/sites", {
+        method: editingSiteId ? "PATCH" : "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: $("#siteNameInput").value }),
+      });
+      selectedSiteId = result.id;
+      try { localStorage.setItem("asup.siteId", selectedSiteId); } catch {}
+      $("#siteDialog").close();
+      await loadReports();
+      $("#uploadStatus").textContent = `사이트 저장 완료: ${result.name}`;
+    } catch (error) { $("#siteDialogError").textContent = error.message; }
+    finally { button.disabled = false; }
+  });
+  $("#deleteSiteButton").addEventListener("click", async () => {
+    const site = sites.find((item) => item.id === selectedSiteId);
+    if (!site || !window.confirm(`${site.name} 사이트를 삭제할까요? 장비가 남아 있으면 삭제되지 않습니다.`)) return;
+    try {
+      await fetchJson(`api/sites/${encodeURIComponent(site.id)}`, { method: "DELETE" });
+      selectedSiteId = "unassigned";
+      try { localStorage.setItem("asup.siteId", selectedSiteId); } catch {}
+      await loadReports();
+      $("#uploadStatus").textContent = "사이트 삭제 완료";
+    } catch (error) { $("#uploadStatus").textContent = error.message; }
+  });
+  $("#deviceForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const button = $("#deviceForm button[type=submit]");
+    button.disabled = true;
+    try {
+      const { deviceId, action } = deviceAction;
+      const target = $("#deviceTargetSelect").value;
+      await fetchJson(`api/devices/${deviceId}/${action}`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(action === "move" ? { siteId: target } : { targetDeviceId: target }),
+      });
+      $("#deviceDialog").close();
+      report = normalizeReport({});
+      await loadReports();
+      $("#uploadStatus").textContent = action === "move" ? "장비와 전체 이력을 이동했습니다." : "장비 이력을 연결했습니다.";
+    } catch (error) { $("#deviceDialogError").textContent = error.message; }
+    finally { button.disabled = false; }
+  });
+  $("#previousReportButton").addEventListener("click", async () => {
+    try { if (report.comparison?.previousFile) await openReport(report.comparison.previousFile); }
+    catch (error) { $("#uploadStatus").textContent = error.message; }
+  });
 }
 
 async function init() {
