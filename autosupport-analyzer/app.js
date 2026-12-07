@@ -10,10 +10,6 @@ let editingSiteId = null;
 let deviceAction = null;
 let reportRequest = 0;
 let comparisonFilter = null;
-let currentUser = null;
-let permissionLabels = {};
-let requestablePermissions = [];
-let adminUsers = [];
 
 const $ = (selector) => document.querySelector(selector);
 
@@ -1040,254 +1036,11 @@ function changeValue(value) {
   return `<span class="change-value">${escapeHtml(value)}</span>`;
 }
 
-class AuthRequiredError extends Error {}
-
 async function fetchJson(url, options) {
   const response = await fetch(url, options);
-  const payload = await response.json().catch(() => ({}));
-  if (response.status === 401 && !String(url).startsWith("api/auth/")) {
-    showAuthScreen(payload.error || "로그인이 필요합니다.");
-    throw new AuthRequiredError(payload.error || "로그인이 필요합니다.");
-  }
+  const payload = await response.json();
   if (!response.ok) throw new Error(payload.error || response.statusText);
   return payload;
-}
-
-function postJson(url, data, method = "POST") {
-  return fetchJson(url, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) });
-}
-
-/* ---- 로그인 · 계정 · 권한 ---- */
-
-function can(permission) {
-  return Boolean(currentUser?.permissions.includes(permission));
-}
-
-function permissionChips(permissions) {
-  const all = Object.keys(permissionLabels);
-  if (all.length && all.every((key) => permissions.includes(key))) return '<span class="perm-chip">전체 권한</span>';
-  return permissions.length
-    ? permissions.map((key) => `<span class="perm-chip">${escapeHtml(permissionLabels[key] || key)}</span>`).join("")
-    : '<span class="perm-chip perm-chip--muted">조회만</span>';
-}
-
-function applyUser(user) {
-  currentUser = user;
-  document.body.dataset.perms = ["view", ...user.permissions].join(" ");
-  document.body.classList.add("is-authenticated");
-  $("#authScreen").hidden = true;
-  $("#accountName").textContent = `${user.name} (${user.username})`;
-  $("#accountPerms").innerHTML = permissionChips(user.permissions);
-  $("#defaultPasswordWarning").hidden = !user.defaultPassword;
-  if (can("admin")) refreshPendingCount();
-}
-
-function showAuthScreen(message = "") {
-  currentUser = null;
-  serverAvailable = false;
-  document.body.dataset.perms = "";
-  document.body.classList.remove("is-authenticated");
-  document.querySelectorAll("dialog[open]").forEach((dialog) => dialog.close());
-  report = normalizeReport({});
-  savedReports = [];
-  $("#reportLibrary").innerHTML = "";
-  $("#authScreen").hidden = false;
-  $("#registerForm").hidden = true;
-  $("#loginForm").hidden = false;
-  $("#loginMessage").textContent = message;
-  $("#loginMessage").classList.remove("is-success");
-  $("#loginPassword").value = "";
-  $("#loginUsername").focus();
-}
-
-async function loadAuthOptions() {
-  if (requestablePermissions.length) return;
-  const options = await fetchJson("api/auth/options");
-  permissionLabels = options.permissions;
-  requestablePermissions = options.requestable;
-  $("#registerPermissions").innerHTML = requestablePermissions
-    .map((key) => `<label class="check"><input type="checkbox" value="${escapeHtml(key)}" /> ${escapeHtml(permissionLabels[key])}</label>`)
-    .join("");
-}
-
-async function startSession(user) {
-  applyUser(user);
-  renderReport();
-  await loadReports();
-}
-
-async function refreshPendingCount() {
-  try {
-    adminUsers = await fetchJson("api/admin/users");
-    const pending = adminUsers.filter((user) => user.status === "pending").length;
-    $("#pendingCount").textContent = pending;
-    $("#pendingCount").hidden = !pending;
-  } catch {}
-}
-
-const STATUS_LABELS = { pending: ["승인 대기", "warn"], active: ["사용 중", "good"], disabled: ["비활성", "bad"] };
-
-function renderUsers() {
-  const self = currentUser?.id;
-  $("#usersList").innerHTML = adminUsers.map((user) => {
-    const [statusLabel, tone] = STATUS_LABELS[user.status];
-    const checked = user.status === "pending" ? user.requestedPermissions : user.permissions;
-    const boxes = Object.keys(permissionLabels).map((key) => {
-      const locked = user.id === self && key === "admin";
-      return `<label class="check"><input type="checkbox" data-perm-key="${escapeHtml(key)}" ${checked.includes(key) ? "checked" : ""} ${locked ? "disabled" : ""} /> ${escapeHtml(permissionLabels[key])}</label>`;
-    }).join("");
-    const actions = user.status === "pending"
-      ? `<button class="button button--dark" type="button" data-user-action="approve">승인</button>
-         <button class="button icon-button--danger" type="button" data-user-action="reject">거절</button>`
-      : `<button class="button button--dark" type="button" data-user-action="save">권한 저장</button>
-         ${user.id === self ? "" : `<button class="button" type="button" data-user-action="${user.status === "active" ? "disable" : "enable"}">${user.status === "active" ? "비활성화" : "활성화"}</button>`}
-         <button class="button" type="button" data-user-action="reset">비밀번호 초기화</button>
-         ${user.id === self ? "" : '<button class="button icon-button--danger" type="button" data-user-action="delete">삭제</button>'}`;
-    const requested = user.status === "pending" ? `신청: ${user.requestedPermissions.map((key) => permissionLabels[key]).join(", ") || "조회만"}` : `마지막 로그인: ${user.lastLoginAt ? displayTime(user.lastLoginAt) : "-"}`;
-    return `<article class="user-row" data-user-id="${escapeHtml(user.id)}">
-      <div class="user-row__who">
-        <strong>${escapeHtml(user.name)}</strong> <span class="subtle">${escapeHtml(user.username)}</span>
-        ${badge(statusLabel, tone)}${user.id === self ? badge("나", "neutral") : ""}
-        <p class="subtle">신청일: ${escapeHtml(displayTime(user.createdAt))} · ${escapeHtml(requested)}${user.approvedBy ? ` · 승인: ${escapeHtml(user.approvedBy)}` : ""}</p>
-      </div>
-      <div class="user-row__perms">${boxes}</div>
-      <div class="user-row__actions">${actions}</div>
-    </article>`;
-  }).join("") || '<div class="empty-state compact">사용자가 없습니다.</div>';
-}
-
-async function openUsersDialog() {
-  $("#usersDialogStatus").textContent = "";
-  await refreshPendingCount();
-  renderUsers();
-  if (!$("#usersDialog").open) $("#usersDialog").showModal();
-}
-
-async function handleUserAction(button) {
-  const row = button.closest(".user-row");
-  const user = adminUsers.find((item) => item.id === row.dataset.userId);
-  const permissions = [...row.querySelectorAll("[data-perm-key]")].filter((box) => box.checked).map((box) => box.dataset.permKey);
-  const status = $("#usersDialogStatus");
-  const action = button.dataset.userAction;
-  const base = `api/admin/users/${encodeURIComponent(user.id)}`;
-  try {
-    if (action === "approve") {
-      await postJson(`${base}/approve`, { permissions });
-      status.textContent = `${user.username} 계정을 승인했습니다.`;
-    } else if (action === "reject") {
-      if (!window.confirm(`${user.username}의 계정 신청을 거절할까요? 신청 정보는 삭제됩니다.`)) return;
-      await postJson(`${base}/reject`, {});
-      status.textContent = `${user.username} 계정 신청을 거절했습니다.`;
-    } else if (action === "save") {
-      await postJson(base, { permissions }, "PATCH");
-      status.textContent = `${user.username} 권한을 저장했습니다.`;
-    } else if (action === "disable" || action === "enable") {
-      await postJson(base, { status: action === "disable" ? "disabled" : "active" }, "PATCH");
-      status.textContent = `${user.username} 계정을 ${action === "disable" ? "비활성화" : "활성화"}했습니다.`;
-    } else if (action === "reset") {
-      const password = window.prompt(`${user.username}의 새 임시 비밀번호를 입력하세요 (8자 이상). 사용자는 로그인 후 변경해야 합니다.`);
-      if (password === null) return;
-      await postJson(`${base}/reset-password`, { password });
-      status.textContent = `${user.username} 비밀번호를 초기화했습니다. 기존 로그인은 해제됩니다.`;
-    } else if (action === "delete") {
-      if (!window.confirm(`${user.username} 계정을 삭제할까요? 되돌릴 수 없습니다.`)) return;
-      await fetchJson(base, { method: "DELETE" });
-      status.textContent = `${user.username} 계정을 삭제했습니다.`;
-    }
-    status.classList.remove("is-error");
-    if (user.id === currentUser.id) applyUser((await fetchJson("api/auth/me")).user);
-    await refreshPendingCount();
-    renderUsers();
-  } catch (error) {
-    if (error instanceof AuthRequiredError) return;
-    status.textContent = error.message;
-    status.classList.add("is-error");
-  }
-}
-
-function wireAuth() {
-  $("#showRegisterButton").addEventListener("click", async () => {
-    try { await loadAuthOptions(); }
-    catch (error) { $("#loginMessage").textContent = error.message; return; }
-    $("#loginForm").hidden = true;
-    $("#registerForm").hidden = false;
-    $("#registerMessage").textContent = "";
-    $("#registerUsername").focus();
-  });
-  $("#showLoginButton").addEventListener("click", () => {
-    $("#registerForm").hidden = true;
-    $("#loginForm").hidden = false;
-  });
-  $("#loginForm").addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const button = $("#loginForm button[type=submit]");
-    button.disabled = true;
-    $("#loginMessage").classList.remove("is-success");
-    try {
-      const { user } = await postJson("api/auth/login", { username: $("#loginUsername").value, password: $("#loginPassword").value });
-      await loadAuthOptions();
-      $("#loginForm").reset();
-      $("#loginMessage").textContent = "";
-      await startSession(user);
-    } catch (error) {
-      $("#loginMessage").textContent = error.message;
-    } finally { button.disabled = false; }
-  });
-  $("#registerForm").addEventListener("submit", async (event) => {
-    event.preventDefault();
-    if ($("#registerPassword").value !== $("#registerPasswordConfirm").value) {
-      $("#registerMessage").textContent = "비밀번호 확인이 일치하지 않습니다.";
-      return;
-    }
-    const button = $("#registerForm button[type=submit]");
-    button.disabled = true;
-    try {
-      const permissions = [...document.querySelectorAll("#registerPermissions input:checked")].map((box) => box.value);
-      const { user } = await postJson("api/auth/register", {
-        username: $("#registerUsername").value, name: $("#registerName").value,
-        password: $("#registerPassword").value, permissions,
-      });
-      $("#registerForm").reset();
-      $("#registerForm").hidden = true;
-      $("#loginForm").hidden = false;
-      $("#loginUsername").value = user.username;
-      $("#loginMessage").textContent = `${user.username} 계정 신청이 접수되었습니다. 관리자 승인 후 로그인할 수 있습니다.`;
-      $("#loginMessage").classList.add("is-success");
-    } catch (error) {
-      $("#registerMessage").textContent = error.message;
-    } finally { button.disabled = false; }
-  });
-  $("#logoutButton").addEventListener("click", async () => {
-    try { await postJson("api/auth/logout", {}); } catch {}
-    showAuthScreen("로그아웃했습니다.");
-    renderReport();
-  });
-  $("#passwordButton").addEventListener("click", () => {
-    $("#passwordForm").reset();
-    $("#passwordDialogError").textContent = "";
-    $("#passwordDialog").showModal();
-    $("#currentPasswordInput").focus();
-  });
-  $("#passwordForm").addEventListener("submit", async (event) => {
-    event.preventDefault();
-    if ($("#newPasswordInput").value !== $("#newPasswordConfirmInput").value) {
-      $("#passwordDialogError").textContent = "새 비밀번호 확인이 일치하지 않습니다.";
-      return;
-    }
-    try {
-      await postJson("api/auth/password", { currentPassword: $("#currentPasswordInput").value, newPassword: $("#newPasswordInput").value });
-      $("#passwordDialog").close();
-      applyUser((await fetchJson("api/auth/me")).user);
-      $("#uploadStatus").textContent = "비밀번호를 변경했습니다.";
-    } catch (error) {
-      if (!(error instanceof AuthRequiredError)) $("#passwordDialogError").textContent = error.message;
-    }
-  });
-  $("#adminUsersButton").addEventListener("click", () => openUsersDialog().catch(() => {}));
-  $("#usersList").addEventListener("click", (event) => {
-    const button = event.target.closest("[data-user-action]");
-    if (button) handleUserAction(button);
-  });
 }
 
 async function loadReports() {
@@ -1326,8 +1079,8 @@ async function loadReports() {
         ${reportRow(latest, "최신")}
         <details><summary>이전 이력 ${history.length - 1}개 / 최대 10개</summary>${history.slice(1).map((item) => reportRow(item, "이전")).join("") || '<p class="subtle">이전 이력이 없습니다.</p>'}</details>
         <div class="device-actions">
-          <button class="button device-move" type="button" data-perm="manage" data-device="${escapeHtml(deviceId)}">사이트 이동</button>
-          <button class="button device-link" type="button" data-perm="manage" data-device="${escapeHtml(deviceId)}">기존 장비와 이력 연결</button>
+          <button class="button device-move" type="button" data-device="${escapeHtml(deviceId)}">사이트 이동</button>
+          <button class="button device-link" type="button" data-device="${escapeHtml(deviceId)}">기존 장비와 이력 연결</button>
         </div>
       </article>`;
     }).join("") || '<div class="empty-state compact">이 사이트에 저장된 장비가 없습니다.</div>';
@@ -1350,7 +1103,7 @@ async function loadReports() {
       renderReport();
     }
   } catch (error) {
-    if (request !== libraryRequest || error instanceof AuthRequiredError) return;
+    if (request !== libraryRequest) return;
     serverAvailable = false;
     storageLine.textContent = "저장 위치: 로컬 서버 실행 후 확인 가능";
     library.innerHTML = `<div class="empty-state compact">서버 연결 실패: ${escapeHtml(error.message)}<br>server.py 실행 상태를 확인하세요.</div>`;
@@ -1363,7 +1116,7 @@ function reportRow(item, label) {
       <strong>${label} · ${escapeHtml(displayTime(item.savedAt))}</strong>
       <small>${escapeHtml(item.nodes)} nodes / ${escapeHtml(item.volumes)} volumes / ${escapeHtml(item.disks)} disks</small>
     </button>
-    <button class="icon-button icon-button--danger report-delete" type="button" data-perm="delete" aria-label="${escapeHtml(item.cluster)} ${label} 리포트 삭제" data-file="${escapeHtml(item.file)}" data-cluster="${escapeHtml(item.cluster)}">삭제</button>
+    <button class="icon-button icon-button--danger report-delete" type="button" aria-label="${escapeHtml(item.cluster)} ${label} 리포트 삭제" data-file="${escapeHtml(item.file)}" data-cluster="${escapeHtml(item.cluster)}">삭제</button>
   </div>`;
 }
 
@@ -1496,7 +1249,6 @@ function wireInteractions() {
       });
       if (!response.ok) {
         const payload = await response.json().catch(() => ({}));
-        if (response.status === 401) { showAuthScreen(payload.error); return; }
         throw new Error(payload.error || response.statusText);
       }
       const blob = await response.blob();
@@ -1578,15 +1330,7 @@ function wireInteractions() {
 async function init() {
   renderReport();
   wireInteractions();
-  wireAuth();
-  try {
-    const me = await fetchJson("api/auth/me");
-    permissionLabels = me.permissions;
-    requestablePermissions = me.requestable;
-    await startSession(me.user);
-  } catch (error) {
-    showAuthScreen(error.message === "로그인이 필요합니다." ? "" : error.message);
-  }
+  await loadReports();
 }
 
 init();

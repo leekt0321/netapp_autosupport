@@ -12,7 +12,6 @@ import uuid
 import zipfile
 from datetime import datetime
 from http import HTTPStatus
-from http.cookies import CookieError, SimpleCookie
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
@@ -49,7 +48,6 @@ def ensure_sqlite_runtime() -> None:
 if __name__ == "__main__":
     ensure_sqlite_runtime()
 
-from auth import PERMISSIONS, REQUESTABLE, SESSION_SECONDS, Auth, AuthError
 from inventory import Inventory, build_chassis_reports
 from excel_export import export_report_xlsx
 
@@ -59,8 +57,6 @@ UPLOADS = ROOT / "uploads"
 EXTRACTED = ROOT / "work" / "extracted"
 REPORTS = ROOT / "reports"
 STATIC_FILES = {"", "index.html", "app.js", "styles.css", "report-data.js"}
-# Files the login screen needs; everything else requires a session.
-PUBLIC_FILES = {"", "index.html", "app.js", "styles.css"}
 GiB = 1024 * 1024 * 1024
 # One upload is held in memory while parsed (about 2-3x its size), so keep it
 # well below free RAM. A 12-node batch of ~100 MB ASUPs still fits.
@@ -68,17 +64,11 @@ MAX_UPLOAD_BYTES = 1 * GiB
 MAX_EXPORT_BYTES = 64 * 1024 * 1024
 # Total size after extracting every archive of one upload (ASUPs expand ~4-6x).
 MAX_EXTRACTED_BYTES = 3 * GiB
-SESSION_COOKIE = "asup_session"
 inventory = Inventory(REPORTS)
-_auth_stores: dict[str, Auth] = {}
 
 
-def get_auth() -> Auth:
-    """Accounts live in the inventory database, so one backup covers both."""
-    key = str(inventory.database)
-    if key not in _auth_stores:
-        _auth_stores[key] = Auth(inventory.database)
-    return _auth_stores[key]
+class Forbidden(Exception):
+    """Request refused before any work is done (cross-site requests)."""
 
 
 def ensure_dirs() -> None:
@@ -86,7 +76,6 @@ def ensure_dirs() -> None:
     EXTRACTED.mkdir(parents=True, exist_ok=True)
     REPORTS.mkdir(exist_ok=True)
     inventory.ensure()
-    get_auth().ensure()
 
 
 def find_7za() -> str | None:
@@ -214,44 +203,21 @@ def discover_asup_folders(root: Path) -> list[Path]:
 class Handler(SimpleHTTPRequestHandler):
     server_version = "NetAppASUPAnalyzer/0.5"
 
-    # ---- authentication helpers ------------------------------------------------
-
-    def session_token(self) -> str | None:
-        try:
-            cookie = SimpleCookie(self.headers.get("Cookie", ""))
-        except CookieError:
-            return None
-        morsel = cookie.get(SESSION_COOKIE)
-        return morsel.value if morsel else None
-
-    def current_user(self) -> dict:
-        return get_auth().user_for_token(self.session_token())
-
-    def require(self, permission: str | None = None) -> dict:
-        """Any approved account may view; other actions need the named permission."""
-        user = self.current_user()
-        if permission and permission not in user["permissions"]:
-            raise AuthError(f"'{PERMISSIONS[permission]}' 권한이 없습니다. 관리자에게 요청하세요.", 403)
-        return user
-
     def check_origin(self) -> None:
         """Block cross-site form posts (CSRF). Browsers send Origin on POST/PATCH/DELETE."""
         origin = self.headers.get("Origin")
         if origin and urlparse(origin).netloc.lower() != (self.headers.get("Host") or "").lower():
-            raise AuthError("다른 사이트에서 보낸 요청은 허용하지 않습니다.", 403)
+            raise Forbidden("다른 사이트에서 보낸 요청은 허용하지 않습니다.")
         if (self.headers.get("Sec-Fetch-Site") or "").lower() == "cross-site":
-            raise AuthError("다른 사이트에서 보낸 요청은 허용하지 않습니다.", 403)
-
-    def session_cookie(self, token: str, max_age: int) -> str:
-        return f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}"
+            raise Forbidden("다른 사이트에서 보낸 요청은 허용하지 않습니다.")
 
     def dispatch(self, handler) -> None:
         try:
             handler()
-        except AuthError as exc:
+        except Forbidden as exc:
             # Unread request bodies would corrupt a kept-alive connection.
             self.close_connection = True
-            self.send_json({"error": str(exc), "auth": exc.status == 401}, HTTPStatus(exc.status))
+            self.send_json({"error": str(exc)}, HTTPStatus.FORBIDDEN)
         except (ValueError, TypeError, RuntimeError, KeyError, json.JSONDecodeError) as exc:
             self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
         except Exception as exc:  # unexpected: keep details in the server log
@@ -275,18 +241,6 @@ class Handler(SimpleHTTPRequestHandler):
     def handle_get(self) -> None:
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
-        if path == "/api/auth/me":
-            self.send_json({"user": self.current_user(), "permissions": PERMISSIONS, "requestable": REQUESTABLE})
-            return
-        if path == "/api/auth/options":
-            self.send_json({"permissions": PERMISSIONS, "requestable": REQUESTABLE})
-            return
-        if path == "/api/admin/users":
-            self.require("admin")
-            self.send_json(get_auth().users())
-            return
-        if path.startswith("/api/"):
-            self.require()
         if path == "/api/sites":
             self.send_json(inventory.sites())
             return
@@ -307,8 +261,6 @@ class Handler(SimpleHTTPRequestHandler):
             return
         name = path.lstrip("/")
         if name in STATIC_FILES:
-            if name not in PUBLIC_FILES:
-                self.require()
             self.serve_file(ROOT / (name or "index.html"))
             return
         self.send_error(HTTPStatus.NOT_FOUND)
@@ -316,52 +268,11 @@ class Handler(SimpleHTTPRequestHandler):
     def handle_post(self) -> None:
         self.check_origin()
         path = urlparse(self.path).path
-        auth = get_auth()
-        if path == "/api/auth/login":
-            data = self.read_json()
-            token, user = auth.login(data.get("username"), data.get("password"))
-            print(f"[{time.strftime('%H:%M:%S')}] login: {user['username']}", flush=True)
-            self.send_json({"user": user}, headers={"Set-Cookie": self.session_cookie(token, SESSION_SECONDS)})
-            return
-        if path == "/api/auth/logout":
-            auth.logout(self.session_token())
-            self.send_json({"ok": True}, headers={"Set-Cookie": self.session_cookie("", 0)})
-            return
-        if path == "/api/auth/register":
-            data = self.read_json()
-            user = auth.register(data.get("username"), data.get("name"), data.get("password"), data.get("permissions"))
-            print(f"[{time.strftime('%H:%M:%S')}] registration requested: {user['username']}", flush=True)
-            self.send_json({"user": user}, HTTPStatus.CREATED)
-            return
-        if path == "/api/auth/password":
-            user = self.require()
-            data = self.read_json()
-            auth.change_password(user["id"], data.get("currentPassword"), data.get("newPassword"))
-            self.send_json({"ok": True})
-            return
-        route = re.fullmatch(r"/api/admin/users/([a-f0-9]+)/(approve|reject|reset-password)", path)
-        if route:
-            actor = self.require("admin")
-            user_id, action = route.groups()
-            data = self.read_json()
-            if action == "approve":
-                result = auth.approve(user_id, data.get("permissions", []), actor)
-            elif action == "reject":
-                auth.reject(user_id)
-                result = {"ok": True}
-            else:
-                auth.reset_password(user_id, data.get("password"))
-                result = {"ok": True}
-            print(f"[{time.strftime('%H:%M:%S')}] admin {actor['username']}: {action} {user_id}", flush=True)
-            self.send_json(result)
-            return
         if path == "/api/sites":
-            self.require("manage")
             self.send_json(inventory.save_site(self.read_json().get("name")), HTTPStatus.CREATED)
             return
         route = re.fullmatch(r"/api/devices/([a-f0-9]+)/([a-z]+)", path)
         if route:
-            self.require("manage")
             device_id, action = route.groups()
             data = self.read_json()
             if action == "move":
@@ -373,11 +284,9 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_json({"ok": True})
             return
         if path == "/api/upload":
-            self.require("upload")
             self.handle_upload()
             return
         if path == "/api/export/excel":
-            self.require("export")
             self.handle_excel_export()
             return
         self.send_error(HTTPStatus.NOT_FOUND)
@@ -385,15 +294,7 @@ class Handler(SimpleHTTPRequestHandler):
     def handle_patch(self) -> None:
         self.check_origin()
         path = urlparse(self.path).path
-        route = re.fullmatch(r"/api/admin/users/([a-f0-9]+)", path)
-        if route:
-            actor = self.require("admin")
-            result = get_auth().update_user(route.group(1), self.read_json(), actor)
-            print(f"[{time.strftime('%H:%M:%S')}] admin {actor['username']}: update {route.group(1)}", flush=True)
-            self.send_json(result)
-            return
         if path.startswith("/api/sites/"):
-            self.require("manage")
             self.send_json(inventory.save_site(self.read_json().get("name"), path.rsplit("/", 1)[-1]))
             return
         self.send_error(HTTPStatus.NOT_FOUND)
@@ -401,19 +302,10 @@ class Handler(SimpleHTTPRequestHandler):
     def handle_delete(self) -> None:
         self.check_origin()
         path = unquote(urlparse(self.path).path)
-        route = re.fullmatch(r"/api/admin/users/([a-f0-9]+)", path)
-        if route:
-            actor = self.require("admin")
-            get_auth().delete_user(route.group(1), actor)
-            print(f"[{time.strftime('%H:%M:%S')}] admin {actor['username']}: delete user {route.group(1)}", flush=True)
-            self.send_json({"ok": True})
-            return
         if path.startswith("/api/reports/"):
-            self.require("delete")
             self.delete_report(path.rsplit("/", 1)[-1])
             return
         if path.startswith("/api/sites/"):
-            self.require("delete")
             inventory.delete_site(path.rsplit("/", 1)[-1])
             self.send_json({"sites": inventory.sites()})
             return
@@ -574,9 +466,5 @@ def main() -> None:
 if __name__ == "__main__":
     if "--check-runtime" in sys.argv:
         print(f"Runtime OK: {sys.executable}")
-    elif "--reset-admin" in sys.argv:
-        ensure_dirs()
-        get_auth().reset_admin()
-        print("admin 계정을 기본 비밀번호(1234qwer)와 전체 권한으로 복구했습니다. 로그인 후 비밀번호를 바꾸세요.")
     else:
         main()

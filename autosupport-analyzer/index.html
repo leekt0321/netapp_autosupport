@@ -6,39 +6,7 @@
     <title>NetApp AutoSupport 구성 리포트</title>
     <link rel="stylesheet" href="styles.css" />
   </head>
-  <body data-perms="">
-    <section class="auth-screen" id="authScreen" hidden>
-      <div class="auth-card">
-        <div class="auth-brand">
-          <span class="rail__logo" aria-hidden="true">A</span>
-          <span><strong>ASUP Analyzer</strong><small>NetApp ONTAP AutoSupport</small></span>
-        </div>
-        <form id="loginForm" class="auth-form">
-          <h1>로그인</h1>
-          <label class="site-field">아이디<input id="loginUsername" autocomplete="username" required maxlength="32" /></label>
-          <label class="site-field">비밀번호<input id="loginPassword" type="password" autocomplete="current-password" required maxlength="128" /></label>
-          <p id="loginMessage" class="auth-message" role="alert"></p>
-          <button class="button button--dark" type="submit">로그인</button>
-          <p class="subtle auth-switch">계정이 없으면 <button class="link-button" type="button" id="showRegisterButton">계정 생성 신청</button></p>
-        </form>
-        <form id="registerForm" class="auth-form" hidden>
-          <h1>계정 생성 신청</h1>
-          <p class="subtle">신청 후 관리자가 승인하면 로그인할 수 있습니다.</p>
-          <label class="site-field">아이디<input id="registerUsername" autocomplete="username" required minlength="3" maxlength="32" pattern="[A-Za-z0-9._\-]{3,32}" title="영문·숫자·. _ - 조합 3~32자" /></label>
-          <label class="site-field">이름<input id="registerName" autocomplete="name" required maxlength="50" /></label>
-          <label class="site-field">비밀번호<input id="registerPassword" type="password" autocomplete="new-password" required minlength="8" maxlength="128" /></label>
-          <label class="site-field">비밀번호 확인<input id="registerPasswordConfirm" type="password" autocomplete="new-password" required minlength="8" maxlength="128" /></label>
-          <fieldset class="permission-picker">
-            <legend>사용할 기능 <small>리포트 조회는 기본 제공</small></legend>
-            <div id="registerPermissions"></div>
-          </fieldset>
-          <p id="registerMessage" class="auth-message" role="alert"></p>
-          <button class="button button--dark" type="submit">신청</button>
-          <p class="subtle auth-switch"><button class="link-button" type="button" id="showLoginButton">로그인으로 돌아가기</button></p>
-        </form>
-      </div>
-    </section>
-
+  <body>
     <aside class="rail" aria-label="Report sections">
       <div class="rail__brand">
         <span class="rail__logo" aria-hidden="true">A</span>
@@ -75,14 +43,6 @@
     </aside>
 
     <main class="shell">
-      <div class="account-bar">
-        <p class="account-warning" id="defaultPasswordWarning" hidden>기본 비밀번호를 사용 중입니다. 비밀번호를 변경하세요.</p>
-        <span class="account-name" id="accountName"></span>
-        <span class="account-perms" id="accountPerms"></span>
-        <button class="button" id="adminUsersButton" type="button" data-perm="admin">사용자 관리 <span class="count-badge" id="pendingCount" hidden></span></button>
-        <button class="button" id="passwordButton" type="button">비밀번호 변경</button>
-        <button class="button" id="logoutButton" type="button">로그아웃</button>
-      </div>
       <section class="mast" id="overview">
         <div>
           <p class="eyebrow">NetApp ONTAP AutoSupport Analyzer</p>
@@ -90,8 +50,8 @@
           <p class="subtle" id="sourceLine"></p>
         </div>
         <div class="mast__actions">
-          <button class="button button--dark" id="excelExportButton" type="button" data-perm="export">Excel</button>
-          <button class="button" id="exportButton" type="button" data-perm="export">JSON</button>
+          <button class="button button--dark" id="excelExportButton" type="button">Excel</button>
+          <button class="button" id="exportButton" type="button">JSON</button>
         </div>
       </section>
 
@@ -104,14 +64,13 @@
           <label class="site-field" for="siteSelect">조회할 사이트 (고객사)
             <select id="siteSelect"><option value="unassigned">미분류</option></select>
           </label>
-          <button class="button" id="createSiteButton" type="button" data-perm="manage">사이트 추가</button>
-          <button class="button" id="renameSiteButton" type="button" data-perm="manage">이름 수정</button>
-          <button class="button" id="deleteSiteButton" type="button" data-perm="delete">사이트 삭제</button>
+          <button class="button" id="createSiteButton" type="button">사이트 추가</button>
+          <button class="button" id="renameSiteButton" type="button">이름 수정</button>
+          <button class="button" id="deleteSiteButton" type="button">사이트 삭제</button>
           <span class="subtle" id="siteSummary" aria-live="polite"></span>
         </div>
         <div class="ingest-grid">
-          <p class="empty-state compact" data-without="upload">업로드 권한이 없습니다. 저장된 리포트 조회만 가능합니다. 업로드가 필요하면 관리자에게 권한을 요청하세요.</p>
-          <form id="uploadForm" class="upload-panel" data-perm="upload">
+          <form id="uploadForm" class="upload-panel">
             <p class="subtle upload-note" style="grid-column: 1 / -1">업로드는 Chassis ID로 기존 소속 사이트에 자동 저장됩니다. 등록된 장비가 없으면 미분류로 저장됩니다.</p>
             <label class="drop-zone">
               <span>AutoSupport 압축 파일</span>
@@ -410,30 +369,6 @@
           <button class="button button--dark" type="submit">적용</button>
         </div>
       </form>
-    </dialog>
-    <dialog id="passwordDialog">
-      <form id="passwordForm" class="dialog-form">
-        <h2>비밀번호 변경</h2>
-        <label class="site-field">현재 비밀번호<input id="currentPasswordInput" type="password" autocomplete="current-password" required maxlength="128" /></label>
-        <label class="site-field">새 비밀번호 (8자 이상)<input id="newPasswordInput" type="password" autocomplete="new-password" required minlength="8" maxlength="128" /></label>
-        <label class="site-field">새 비밀번호 확인<input id="newPasswordConfirmInput" type="password" autocomplete="new-password" required minlength="8" maxlength="128" /></label>
-        <p id="passwordDialogError" class="subtle" role="alert"></p>
-        <div class="dialog-actions">
-          <button class="button" type="button" data-close-dialog="passwordDialog">취소</button>
-          <button class="button button--dark" type="submit">변경</button>
-        </div>
-      </form>
-    </dialog>
-    <dialog id="usersDialog" class="dialog--wide">
-      <div class="dialog-form">
-        <div class="users-head">
-          <h2>사용자 관리</h2>
-          <button class="button" type="button" data-close-dialog="usersDialog">닫기</button>
-        </div>
-        <p class="subtle">승인 대기 계정은 신청한 기능이 미리 체크되어 있습니다. 권한을 조정한 뒤 승인하세요. 리포트 조회는 모든 승인 계정에 기본 제공됩니다.</p>
-        <p id="usersDialogStatus" class="users-status" role="status"></p>
-        <div id="usersList" class="users-list"></div>
-      </div>
     </dialog>
     <script src="app.js"></script>
     <script>
