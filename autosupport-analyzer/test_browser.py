@@ -114,6 +114,9 @@ class BrowserTests(unittest.TestCase):
                     if not browser:
                         raise AssertionError(root.joinpath("firefox.log").read_text())
                     browser.command("WebDriver:Navigate", {"url": f"http://127.0.0.1:{httpd.server_port}/"})
+                    browser.wait_for("!document.querySelector('#authScreen').hidden")
+                    browser.js("document.querySelector('#loginUsername').value='admin'; document.querySelector('#loginPassword').value='1234qwer'; document.querySelector('#loginForm').requestSubmit();")
+                    browser.wait_for("document.body.classList.contains('is-authenticated')")
                     browser.wait_for("document.querySelectorAll('.device-card').length > 0")
                     browser.wait_for("document.querySelectorAll('.node-card').length > 0")
                     browser.js("window.testErrors = []; window.addEventListener('error', e => window.testErrors.push(e.message)); window.addEventListener('unhandledrejection', e => window.testErrors.push(String(e.reason)));")

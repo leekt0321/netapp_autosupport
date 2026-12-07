@@ -316,12 +316,17 @@ class HttpTests(unittest.TestCase):
                 thread = threading.Thread(target=httpd.serve_forever, daemon=True)
                 thread.start()
                 base = f"http://127.0.0.1:{httpd.server_port}"
+                cookie = {}
                 def request(path, method="GET", data=None, content_type="application/json"):
                     body = json.dumps(data).encode() if isinstance(data, dict) else data
-                    req = urllib.request.Request(base + path, body, {"Content-Type": content_type}, method=method)
+                    headers = {"Content-Type": content_type, **({"Cookie": cookie["value"]} if cookie else {})}
+                    req = urllib.request.Request(base + path, body, headers, method=method)
                     with urllib.request.urlopen(req) as response:
+                        if response.headers.get("Set-Cookie"):
+                            cookie["value"] = response.headers["Set-Cookie"].split(";")[0]
                         return response.status, response.read()
                 try:
+                    request("/api/auth/login", "POST", {"username": "admin", "password": "1234qwer"})
                     _, body = request("/api/sites", "POST", {"name": "HTTP 고객사"})
                     site_id = json.loads(body)["id"]
                     folder = write_asup(root / "fixture", "HTTP-CHASSIS", "SN-1", "node1")

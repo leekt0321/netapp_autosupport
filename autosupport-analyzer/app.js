@@ -9,6 +9,11 @@ let libraryRequest = 0;
 let editingSiteId = null;
 let deviceAction = null;
 let reportRequest = 0;
+let comparisonFilter = null;
+let currentUser = null;
+let permissionLabels = {};
+let requestablePermissions = [];
+let adminUsers = [];
 
 const $ = (selector) => document.querySelector(selector);
 
@@ -292,7 +297,8 @@ function table(selector, columns, rows, empty = "없음", options = {}) {
           return `<td>${html ?? "-"}</td>`;
         })
         .join("");
-      return `<tr>${cells}</tr>`;
+      const rowClass = options.rowClass ? options.rowClass(row) : "";
+      return `<tr${rowClass ? ` class="${escapeHtml(rowClass)}"` : ""}>${cells}</tr>`;
     })
     .join("");
   target.innerHTML = `<thead><tr>${head}</tr></thead><tbody>${body}</tbody>`;
@@ -784,17 +790,249 @@ function displayTime(value) {
 
 function renderComparison() {
   const comparison = report.comparison || {};
+  const changes = (comparison.changes || []).map((change) => ({ ...change, summary: describeChange(change) }));
   $("#comparisonSummary").textContent = comparison.message || "장비 리포트를 선택하세요.";
   $("#deviceIdentityLine").textContent = report.id ? `${report.siteName || "미분류"} / Chassis ID: ${report.chassisId || "없음 — 자동 병합하지 않은 장비"} / Cluster UUID: ${report.cluster.uuid || "이전 리포트에 미저장"}` : "";
   $("#reportScopeLine").textContent = [report.scopeNote, report.nodes.some((node) => node.carriedForward) ? "미업로드 노드는 이전 정보를 유지하며 각 카드에 마지막 반영 시점을 표시합니다." : ""].filter(Boolean).join(" ");
   $("#previousReportButton").hidden = !comparison.previousFile;
+  if (comparisonFilter && !changes.some((change) => changeFilterValue(change, comparisonFilter.field) === comparisonFilter.value)) comparisonFilter = null;
+  renderChangeDigest(changes);
+  const rows = comparisonFilter ? changes.filter((change) => changeFilterValue(change, comparisonFilter.field) === comparisonFilter.value) : changes;
   table("#comparisonTable", [
-    { label: "구분", value: "section" },
+    { label: "구분", value: (row) => changeSectionLabel(row.section) },
     { label: "항목", value: "item" },
-    { label: "판정", value: "kind" },
+    { label: "판정", value: (row) => badge(row.kind, changeKindInfo(row.kind).tone), sortValue: "kind", html: true },
+    { label: "변경 요약", value: (row) => changeSummaryHtml(row.summary), sortValue: (row) => changeSummaryText(row.summary), html: true },
     { label: "이전", value: (row) => changeValue(row.before), html: true },
     { label: "현재", value: (row) => changeValue(row.after), html: true },
-  ], comparison.changes || [], report.id ? "비교할 변경 사항이 없습니다." : "리포트를 선택하면 직전 이력과 비교합니다.", { searchable: true });
+  ], rows, report.id ? "비교할 변경 사항이 없습니다." : "리포트를 선택하면 직전 이력과 비교합니다.", {
+    searchable: true,
+    rowClass: (row) => `change-row change-row--${changeKindInfo(row.kind).key}`,
+  });
+}
+
+/* ---- 형상 변경 해석: 서버 비교 결과(before/after)를 사람이 읽는 요약으로 바꾼다 ---- */
+
+const CHANGE_SECTIONS = {
+  networkInterfaces: "LIF", networkPorts: "네트워크 포트", aggregates: "Aggregate", volumes: "볼륨",
+  luns: "LUN", igroups: "Igroup", shelves: "쉘프", licenses: "라이선스", cifsShares: "CIFS 공유",
+  nfsExportRules: "NFS Export Rule",
+};
+
+const CHANGE_KINDS = {
+  "변경": { key: "modify", tone: "info" },
+  "추가": { key: "add", tone: "good" },
+  "제거": { key: "remove", tone: "bad" },
+  "수집 보완": { key: "info", tone: "muted" },
+  "컨트롤러 교체 추정": { key: "alert", tone: "danger" },
+  "추가 / 식별 확인": { key: "alert", tone: "warn" },
+};
+
+const CHANGE_FIELDS = {
+  address: "IP 주소", netmask: "Netmask", gateway: "Gateway", home: "Home 포트", current: "현재 포트",
+  homeDisplay: "Home 포트", currentDisplay: "현재 포트", failoverGroup: "Failover Group", failoverPolicy: "Failover Policy",
+  failoverTargets: "Failover 대상", status: "상태", role: "Role", protocol: "Protocol", link: "Link", speed: "Speed",
+  health: "Health", broadcastDomain: "Broadcast Domain", usage: "사용 여부", ipspace: "IPspace", mac: "MAC",
+  ifgrpMembers: "ifgrp 멤버", portDisplay: "포트 구성", diskType: "디스크 유형", diskCount: "디스크 수",
+  usableSize: "Usable Size", maxRaid: "Max RAID", raidType: "RAID", root: "Root", aggregate: "Aggregate",
+  size: "크기", type: "유형", volumeType: "Volume Type", state: "State", exportPolicy: "Export Policy",
+  junctionPath: "Junction Path", securityStyle: "Security Style", snapshotPolicy: "Snapshot Policy",
+  schedules: "Snapshot 스케줄", snapshotSpace: "Snapshot 예약", fractionalReserve: "Fractional Reserve",
+  ostype: "OS Type", mapped: "매핑", igroup: "Igroup", initiators: "Initiator", lunId: "LUN ID",
+  reportingNodes: "Reporting Nodes", spaceReserve: "Space Reserve", spaceAllocation: "Space Allocation",
+  boundPortset: "Portset", childIgroups: "Child Igroup", mappedLuns: "매핑 LUN 수", initDetails: "Initiator 상세",
+  modules: "IOM 모듈", product: "제품", name: "이름", serial: "시리얼", package: "Package", installed: "설치 유형",
+  entitlement: "Entitlement", nodeSerial: "노드 시리얼", group: "라이선스 그룹", path: "경로", properties: "속성",
+  symlink: "Symlink", offlineCaching: "Offline Caching", vscanProfile: "Vscan Profile", server: "CIFS 서버",
+  protocols: "Protocol", clientMatch: "Client Match", roRule: "RO Rule", rwRule: "RW Rule", superuser: "Superuser",
+  anonymousUser: "Anonymous User", uuid: "UUID",
+};
+
+// 표시용으로 중복 저장된 필드: 기본 필드가 함께 바뀌면 요약에서 생략
+const CHANGE_DERIVED = { homeDisplay: "home", currentDisplay: "current", portDisplay: "ifgrpMembers", sizeBytes: "size", group: "serial", initDetails: "initiators" };
+
+// 추가/제거 시 무엇이 생기고 없어졌는지 알 수 있는 대표 필드
+const CHANGE_BRIEF = {
+  networkInterfaces: ["address", "role", "home"], networkPorts: ["role", "link", "speed", "broadcastDomain"],
+  aggregates: ["diskType", "diskCount", "usableSize"], volumes: ["size", "aggregate", "type"],
+  luns: ["size", "igroup", "mapped"], igroups: ["protocol", "initiators"], shelves: ["name", "product"],
+  licenses: ["package", "type"], cifsShares: ["path"], nfsExportRules: ["clientMatch", "rwRule"],
+};
+
+// 상단 "주요 변경"에 올릴 필드 (IP·식별·버전·링크 상태 등)
+const CHANGE_KEY_FIELDS = new Set(["address", "netmask", "gateway", "SP IP", "시리얼", "hostname", "모델", "System ID", "ONTAP",
+  "SP 펌웨어", "home", "current", "link", "health", "status", "speed", "clientMatch", "트랩 대상", "서비스 활성",
+  "트랩 활성 설정", "설정 서버", "Timezone", "클러스터 이름", "Cluster UUID", "Chassis ID", "modules"]);
+const CHANGE_KEY_SECTIONS = new Set(["networkInterfaces", "aggregates", "shelves", "컨트롤러"]);
+const CHANGE_IP_FIELDS = new Set(["address", "netmask", "gateway", "SP IP", "clientMatch", "트랩 대상", "설정 서버"]);
+
+function changeSectionLabel(section) {
+  return CHANGE_SECTIONS[section] || section || "-";
+}
+
+function changeKindInfo(kind) {
+  return CHANGE_KINDS[kind] || { key: "modify", tone: "info" };
+}
+
+function changeFilterValue(change, field) {
+  return field === "section" ? changeSectionLabel(change.section) : change.kind;
+}
+
+function isEmptyChangeValue(value) {
+  return value === null || value === undefined || value === "" || value === "-" || value === "없음";
+}
+
+function formatChangeValue(value, field) {
+  if (value === null || value === undefined) return "미수집";
+  if (typeof value === "boolean") return value ? "활성" : "비활성";
+  if (Array.isArray(value)) {
+    if (!value.length) return "없음";
+    return value.map((item) => (item && typeof item === "object" ? Object.values(item).filter((v) => !isEmptyChangeValue(v)).join(" ") : String(item))).join(", ");
+  }
+  if (value && typeof value === "object") return JSON.stringify(value);
+  const text = String(value);
+  if (field === "ONTAP") return text.match(/Release\s+([^:]+)/)?.[1]?.trim() || text;
+  return text === "" ? "-" : text;
+}
+
+function changeFieldLabel(field) {
+  return CHANGE_FIELDS[field] || field;
+}
+
+function diffObjects(before, after) {
+  const keys = [...new Set([...Object.keys(before), ...Object.keys(after)])];
+  const changed = keys.filter((key) => JSON.stringify(before[key] ?? null) !== JSON.stringify(after[key] ?? null));
+  const primary = changed.filter((key) => !(CHANGE_DERIVED[key] && changed.includes(CHANGE_DERIVED[key])));
+  return (primary.length ? primary : changed).map((key) => listDiff(key, before[key], after[key]));
+}
+
+function splitListValue(value) {
+  // "a, b, c" 형태의 목록 문자열(Failover 대상, Initiator 등)은 항목 단위로 비교한다
+  if (typeof value !== "string" || !value.includes(",")) return null;
+  return value.split(",").map((item) => item.trim()).filter(Boolean);
+}
+
+function listDiff(field, before, after) {
+  const beforeList = splitListValue(before);
+  const afterList = splitListValue(after);
+  if ((beforeList || afterList) && typeof before === "string" && typeof after === "string" && !isEmptyChangeValue(before) && !isEmptyChangeValue(after)) {
+    before = beforeList || [before.trim()];
+    after = afterList || [after.trim()];
+  }
+  // 배열(트랩 대상, 멤버 포트, 모듈 등)은 늘어난 것/빠진 것만 보여준다
+  if (Array.isArray(before) && Array.isArray(after)) {
+    const fmt = (item) => formatChangeValue([item], field);
+    const left = before.map(fmt);
+    const right = after.map(fmt);
+    const removed = left.filter((item) => !right.includes(item));
+    const added = right.filter((item) => !left.includes(item));
+    if (removed.length || added.length) return { field, before: removed.join(", ") || null, after: added.join(", ") || null, list: true };
+  }
+  return { field, before: formatChangeValue(before, field), after: formatChangeValue(after, field) };
+}
+
+function describeChange(change) {
+  const { before, after, kind } = change;
+  const sectionLabel = changeSectionLabel(change.section);
+  const beforeObject = before && typeof before === "object" && !Array.isArray(before);
+  const afterObject = after && typeof after === "object" && !Array.isArray(after);
+
+  if (kind === "추가" || kind === "제거" || (kind === "추가 / 식별 확인")) {
+    const row = kind === "제거" ? before : after;
+    const fields = (CHANGE_BRIEF[change.section] || []).filter((key) => row && typeof row === "object" && !isEmptyChangeValue(row[key]));
+    const diffs = row && typeof row === "object"
+      ? fields.map((key) => ({ field: key, [kind === "제거" ? "before" : "after"]: formatChangeValue(row[key], key) }))
+      : [{ field: change.section === "컨트롤러" ? "시리얼" : "값", after: formatChangeValue(row) }];
+    const headline = kind === "추가 / 식별 확인" ? "새 컨트롤러 · 식별 확인 필요" : `${sectionLabel} ${kind}`;
+    return { headline, diffs, mode: kind === "제거" ? "remove" : "add", key: CHANGE_KEY_SECTIONS.has(change.section) || kind === "추가 / 식별 확인" };
+  }
+
+  let diffs;
+  if (beforeObject && afterObject) {
+    diffs = diffObjects(before, after);
+  } else {
+    const field = String(change.item || "").split(" / ").pop();
+    diffs = [listDiff(field, before, after)];
+  }
+  const labels = [...new Set(diffs.map((diff) => changeFieldLabel(diff.field)))];
+  const isIp = diffs.some((diff) => CHANGE_IP_FIELDS.has(diff.field));
+  let headline;
+  if (kind === "컨트롤러 교체 추정") headline = "시리얼 변경 · 컨트롤러 교체 추정";
+  else if (kind === "수집 보완") headline = `${labels.join(", ")} 새로 수집`;
+  else headline = `${labels.slice(0, 3).join(", ")}${labels.length > 3 ? ` 외 ${labels.length - 3}개` : ""} 변경`;
+  return {
+    headline, diffs, mode: kind === "수집 보완" ? "info" : "modify", ip: isIp,
+    key: kind === "컨트롤러 교체 추정" || (kind !== "수집 보완" && diffs.some((diff) => CHANGE_KEY_FIELDS.has(diff.field))),
+  };
+}
+
+function changeDiffHtml(diff, mode) {
+  const label = `<span class="change-field">${escapeHtml(changeFieldLabel(diff.field))}</span>`;
+  const del = isEmptyChangeValue(diff.before) ? "" : `<del title="${escapeHtml(diff.before)}">${escapeHtml(diff.before)}</del>`;
+  const ins = isEmptyChangeValue(diff.after) ? "" : `<ins title="${escapeHtml(diff.after)}">${escapeHtml(diff.after)}</ins>`;
+  if (diff.list) return `${label}${del ? `<span class="change-op">−</span>${del}` : ""}${ins ? `<span class="change-op">+</span>${ins}` : ""}`;
+  if (mode === "add" || mode === "info") return `${label}${ins || '<span class="change-empty">-</span>'}`;
+  if (mode === "remove") return `${label}${del || '<span class="change-empty">-</span>'}`;
+  return `${label}${del || '<span class="change-empty">없음</span>'}<span class="change-arrow" aria-label="에서">→</span>${ins || '<span class="change-empty">없음</span>'}`;
+}
+
+function changeSummaryHtml(summary, limit = 4) {
+  const items = summary.diffs.slice(0, limit).map((diff) => `<li>${changeDiffHtml(diff, summary.mode)}</li>`).join("");
+  const more = summary.diffs.length > limit ? `<li class="change-more">외 ${summary.diffs.length - limit}개 항목 · 구성 보기에서 확인</li>` : "";
+  return `<div class="change-summary"><strong>${summary.ip ? '<span class="change-tag">IP</span>' : ""}${escapeHtml(summary.headline)}</strong>${items ? `<ul class="change-diffs">${items}${more}</ul>` : ""}</div>`;
+}
+
+function changeSummaryText(summary) {
+  return [summary.headline, ...summary.diffs.map((diff) => `${changeFieldLabel(diff.field)} ${diff.before ?? ""} ${diff.after ?? ""}`)].join(" ");
+}
+
+function renderChangeDigest(changes) {
+  const target = $("#comparisonDigest");
+  if (!target) return;
+  if (!changes.length) {
+    target.innerHTML = "";
+    target.hidden = true;
+    return;
+  }
+  target.hidden = false;
+  const count = (field) => {
+    const map = new Map();
+    changes.forEach((change) => {
+      const value = changeFilterValue(change, field);
+      map.set(value, (map.get(value) || 0) + 1);
+    });
+    return [...map.entries()].sort((a, b) => b[1] - a[1]);
+  };
+  const chip = (field, value, total, extraClass = "") => {
+    const active = comparisonFilter?.field === field && comparisonFilter.value === value;
+    return `<button type="button" class="change-chip ${extraClass} ${active ? "is-active" : ""}" data-filter-field="${field}" data-filter-value="${escapeHtml(value)}" aria-pressed="${active}">${escapeHtml(value)}<b>${total}</b></button>`;
+  };
+  const kinds = count("kind").map(([value, total]) => chip("kind", value, total, `change-chip--${changeKindInfo(value).key}`)).join("");
+  const sections = count("section").map(([value, total]) => chip("section", value, total)).join("");
+  const keyChanges = changes.filter((change) => change.summary.key);
+  const keyList = keyChanges.slice(0, 8).map((change) => `<li class="change-row--${changeKindInfo(change.kind).key}">
+      <span class="change-highlight__where">${escapeHtml(changeSectionLabel(change.section))} · ${escapeHtml(change.item)}</span>
+      ${changeSummaryHtml(change.summary, 2)}
+    </li>`).join("");
+  target.innerHTML = `
+    <div class="change-digest__filters">
+      <div class="change-digest__group"><span class="change-digest__label">판정</span>${kinds}</div>
+      <div class="change-digest__group"><span class="change-digest__label">영역</span>${sections}</div>
+      ${comparisonFilter ? '<button type="button" class="change-chip change-chip--clear" data-filter-clear>필터 해제</button>' : ""}
+    </div>
+    ${keyChanges.length ? `<div class="change-highlight">
+      <span class="change-digest__label">주요 변경 ${keyChanges.length}건${keyChanges.length > 8 ? " · 상위 8건 표시" : ""}</span>
+      <ul>${keyList}</ul>
+    </div>` : '<p class="change-digest__note">IP·식별 정보·버전·링크 상태 같은 주요 항목의 변경은 없습니다.</p>'}`;
+  target.querySelectorAll("[data-filter-field]").forEach((button) => button.addEventListener("click", () => {
+    const next = { field: button.dataset.filterField, value: button.dataset.filterValue };
+    comparisonFilter = comparisonFilter?.field === next.field && comparisonFilter.value === next.value ? null : next;
+    renderComparison();
+  }));
+  target.querySelector("[data-filter-clear]")?.addEventListener("click", () => {
+    comparisonFilter = null;
+    renderComparison();
+  });
 }
 
 function changeValue(value) {
@@ -802,11 +1040,254 @@ function changeValue(value) {
   return `<span class="change-value">${escapeHtml(value)}</span>`;
 }
 
+class AuthRequiredError extends Error {}
+
 async function fetchJson(url, options) {
   const response = await fetch(url, options);
-  const payload = await response.json();
+  const payload = await response.json().catch(() => ({}));
+  if (response.status === 401 && !String(url).startsWith("api/auth/")) {
+    showAuthScreen(payload.error || "로그인이 필요합니다.");
+    throw new AuthRequiredError(payload.error || "로그인이 필요합니다.");
+  }
   if (!response.ok) throw new Error(payload.error || response.statusText);
   return payload;
+}
+
+function postJson(url, data, method = "POST") {
+  return fetchJson(url, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) });
+}
+
+/* ---- 로그인 · 계정 · 권한 ---- */
+
+function can(permission) {
+  return Boolean(currentUser?.permissions.includes(permission));
+}
+
+function permissionChips(permissions) {
+  const all = Object.keys(permissionLabels);
+  if (all.length && all.every((key) => permissions.includes(key))) return '<span class="perm-chip">전체 권한</span>';
+  return permissions.length
+    ? permissions.map((key) => `<span class="perm-chip">${escapeHtml(permissionLabels[key] || key)}</span>`).join("")
+    : '<span class="perm-chip perm-chip--muted">조회만</span>';
+}
+
+function applyUser(user) {
+  currentUser = user;
+  document.body.dataset.perms = ["view", ...user.permissions].join(" ");
+  document.body.classList.add("is-authenticated");
+  $("#authScreen").hidden = true;
+  $("#accountName").textContent = `${user.name} (${user.username})`;
+  $("#accountPerms").innerHTML = permissionChips(user.permissions);
+  $("#defaultPasswordWarning").hidden = !user.defaultPassword;
+  if (can("admin")) refreshPendingCount();
+}
+
+function showAuthScreen(message = "") {
+  currentUser = null;
+  serverAvailable = false;
+  document.body.dataset.perms = "";
+  document.body.classList.remove("is-authenticated");
+  document.querySelectorAll("dialog[open]").forEach((dialog) => dialog.close());
+  report = normalizeReport({});
+  savedReports = [];
+  $("#reportLibrary").innerHTML = "";
+  $("#authScreen").hidden = false;
+  $("#registerForm").hidden = true;
+  $("#loginForm").hidden = false;
+  $("#loginMessage").textContent = message;
+  $("#loginMessage").classList.remove("is-success");
+  $("#loginPassword").value = "";
+  $("#loginUsername").focus();
+}
+
+async function loadAuthOptions() {
+  if (requestablePermissions.length) return;
+  const options = await fetchJson("api/auth/options");
+  permissionLabels = options.permissions;
+  requestablePermissions = options.requestable;
+  $("#registerPermissions").innerHTML = requestablePermissions
+    .map((key) => `<label class="check"><input type="checkbox" value="${escapeHtml(key)}" /> ${escapeHtml(permissionLabels[key])}</label>`)
+    .join("");
+}
+
+async function startSession(user) {
+  applyUser(user);
+  renderReport();
+  await loadReports();
+}
+
+async function refreshPendingCount() {
+  try {
+    adminUsers = await fetchJson("api/admin/users");
+    const pending = adminUsers.filter((user) => user.status === "pending").length;
+    $("#pendingCount").textContent = pending;
+    $("#pendingCount").hidden = !pending;
+  } catch {}
+}
+
+const STATUS_LABELS = { pending: ["승인 대기", "warn"], active: ["사용 중", "good"], disabled: ["비활성", "bad"] };
+
+function renderUsers() {
+  const self = currentUser?.id;
+  $("#usersList").innerHTML = adminUsers.map((user) => {
+    const [statusLabel, tone] = STATUS_LABELS[user.status];
+    const checked = user.status === "pending" ? user.requestedPermissions : user.permissions;
+    const boxes = Object.keys(permissionLabels).map((key) => {
+      const locked = user.id === self && key === "admin";
+      return `<label class="check"><input type="checkbox" data-perm-key="${escapeHtml(key)}" ${checked.includes(key) ? "checked" : ""} ${locked ? "disabled" : ""} /> ${escapeHtml(permissionLabels[key])}</label>`;
+    }).join("");
+    const actions = user.status === "pending"
+      ? `<button class="button button--dark" type="button" data-user-action="approve">승인</button>
+         <button class="button icon-button--danger" type="button" data-user-action="reject">거절</button>`
+      : `<button class="button button--dark" type="button" data-user-action="save">권한 저장</button>
+         ${user.id === self ? "" : `<button class="button" type="button" data-user-action="${user.status === "active" ? "disable" : "enable"}">${user.status === "active" ? "비활성화" : "활성화"}</button>`}
+         <button class="button" type="button" data-user-action="reset">비밀번호 초기화</button>
+         ${user.id === self ? "" : '<button class="button icon-button--danger" type="button" data-user-action="delete">삭제</button>'}`;
+    const requested = user.status === "pending" ? `신청: ${user.requestedPermissions.map((key) => permissionLabels[key]).join(", ") || "조회만"}` : `마지막 로그인: ${user.lastLoginAt ? displayTime(user.lastLoginAt) : "-"}`;
+    return `<article class="user-row" data-user-id="${escapeHtml(user.id)}">
+      <div class="user-row__who">
+        <strong>${escapeHtml(user.name)}</strong> <span class="subtle">${escapeHtml(user.username)}</span>
+        ${badge(statusLabel, tone)}${user.id === self ? badge("나", "neutral") : ""}
+        <p class="subtle">신청일: ${escapeHtml(displayTime(user.createdAt))} · ${escapeHtml(requested)}${user.approvedBy ? ` · 승인: ${escapeHtml(user.approvedBy)}` : ""}</p>
+      </div>
+      <div class="user-row__perms">${boxes}</div>
+      <div class="user-row__actions">${actions}</div>
+    </article>`;
+  }).join("") || '<div class="empty-state compact">사용자가 없습니다.</div>';
+}
+
+async function openUsersDialog() {
+  $("#usersDialogStatus").textContent = "";
+  await refreshPendingCount();
+  renderUsers();
+  if (!$("#usersDialog").open) $("#usersDialog").showModal();
+}
+
+async function handleUserAction(button) {
+  const row = button.closest(".user-row");
+  const user = adminUsers.find((item) => item.id === row.dataset.userId);
+  const permissions = [...row.querySelectorAll("[data-perm-key]")].filter((box) => box.checked).map((box) => box.dataset.permKey);
+  const status = $("#usersDialogStatus");
+  const action = button.dataset.userAction;
+  const base = `api/admin/users/${encodeURIComponent(user.id)}`;
+  try {
+    if (action === "approve") {
+      await postJson(`${base}/approve`, { permissions });
+      status.textContent = `${user.username} 계정을 승인했습니다.`;
+    } else if (action === "reject") {
+      if (!window.confirm(`${user.username}의 계정 신청을 거절할까요? 신청 정보는 삭제됩니다.`)) return;
+      await postJson(`${base}/reject`, {});
+      status.textContent = `${user.username} 계정 신청을 거절했습니다.`;
+    } else if (action === "save") {
+      await postJson(base, { permissions }, "PATCH");
+      status.textContent = `${user.username} 권한을 저장했습니다.`;
+    } else if (action === "disable" || action === "enable") {
+      await postJson(base, { status: action === "disable" ? "disabled" : "active" }, "PATCH");
+      status.textContent = `${user.username} 계정을 ${action === "disable" ? "비활성화" : "활성화"}했습니다.`;
+    } else if (action === "reset") {
+      const password = window.prompt(`${user.username}의 새 임시 비밀번호를 입력하세요 (8자 이상). 사용자는 로그인 후 변경해야 합니다.`);
+      if (password === null) return;
+      await postJson(`${base}/reset-password`, { password });
+      status.textContent = `${user.username} 비밀번호를 초기화했습니다. 기존 로그인은 해제됩니다.`;
+    } else if (action === "delete") {
+      if (!window.confirm(`${user.username} 계정을 삭제할까요? 되돌릴 수 없습니다.`)) return;
+      await fetchJson(base, { method: "DELETE" });
+      status.textContent = `${user.username} 계정을 삭제했습니다.`;
+    }
+    status.classList.remove("is-error");
+    if (user.id === currentUser.id) applyUser((await fetchJson("api/auth/me")).user);
+    await refreshPendingCount();
+    renderUsers();
+  } catch (error) {
+    if (error instanceof AuthRequiredError) return;
+    status.textContent = error.message;
+    status.classList.add("is-error");
+  }
+}
+
+function wireAuth() {
+  $("#showRegisterButton").addEventListener("click", async () => {
+    try { await loadAuthOptions(); }
+    catch (error) { $("#loginMessage").textContent = error.message; return; }
+    $("#loginForm").hidden = true;
+    $("#registerForm").hidden = false;
+    $("#registerMessage").textContent = "";
+    $("#registerUsername").focus();
+  });
+  $("#showLoginButton").addEventListener("click", () => {
+    $("#registerForm").hidden = true;
+    $("#loginForm").hidden = false;
+  });
+  $("#loginForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const button = $("#loginForm button[type=submit]");
+    button.disabled = true;
+    $("#loginMessage").classList.remove("is-success");
+    try {
+      const { user } = await postJson("api/auth/login", { username: $("#loginUsername").value, password: $("#loginPassword").value });
+      await loadAuthOptions();
+      $("#loginForm").reset();
+      $("#loginMessage").textContent = "";
+      await startSession(user);
+    } catch (error) {
+      $("#loginMessage").textContent = error.message;
+    } finally { button.disabled = false; }
+  });
+  $("#registerForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if ($("#registerPassword").value !== $("#registerPasswordConfirm").value) {
+      $("#registerMessage").textContent = "비밀번호 확인이 일치하지 않습니다.";
+      return;
+    }
+    const button = $("#registerForm button[type=submit]");
+    button.disabled = true;
+    try {
+      const permissions = [...document.querySelectorAll("#registerPermissions input:checked")].map((box) => box.value);
+      const { user } = await postJson("api/auth/register", {
+        username: $("#registerUsername").value, name: $("#registerName").value,
+        password: $("#registerPassword").value, permissions,
+      });
+      $("#registerForm").reset();
+      $("#registerForm").hidden = true;
+      $("#loginForm").hidden = false;
+      $("#loginUsername").value = user.username;
+      $("#loginMessage").textContent = `${user.username} 계정 신청이 접수되었습니다. 관리자 승인 후 로그인할 수 있습니다.`;
+      $("#loginMessage").classList.add("is-success");
+    } catch (error) {
+      $("#registerMessage").textContent = error.message;
+    } finally { button.disabled = false; }
+  });
+  $("#logoutButton").addEventListener("click", async () => {
+    try { await postJson("api/auth/logout", {}); } catch {}
+    showAuthScreen("로그아웃했습니다.");
+    renderReport();
+  });
+  $("#passwordButton").addEventListener("click", () => {
+    $("#passwordForm").reset();
+    $("#passwordDialogError").textContent = "";
+    $("#passwordDialog").showModal();
+    $("#currentPasswordInput").focus();
+  });
+  $("#passwordForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if ($("#newPasswordInput").value !== $("#newPasswordConfirmInput").value) {
+      $("#passwordDialogError").textContent = "새 비밀번호 확인이 일치하지 않습니다.";
+      return;
+    }
+    try {
+      await postJson("api/auth/password", { currentPassword: $("#currentPasswordInput").value, newPassword: $("#newPasswordInput").value });
+      $("#passwordDialog").close();
+      applyUser((await fetchJson("api/auth/me")).user);
+      $("#uploadStatus").textContent = "비밀번호를 변경했습니다.";
+    } catch (error) {
+      if (!(error instanceof AuthRequiredError)) $("#passwordDialogError").textContent = error.message;
+    }
+  });
+  $("#adminUsersButton").addEventListener("click", () => openUsersDialog().catch(() => {}));
+  $("#usersList").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-user-action]");
+    if (button) handleUserAction(button);
+  });
 }
 
 async function loadReports() {
@@ -845,8 +1326,8 @@ async function loadReports() {
         ${reportRow(latest, "최신")}
         <details><summary>이전 이력 ${history.length - 1}개 / 최대 10개</summary>${history.slice(1).map((item) => reportRow(item, "이전")).join("") || '<p class="subtle">이전 이력이 없습니다.</p>'}</details>
         <div class="device-actions">
-          <button class="button device-move" type="button" data-device="${escapeHtml(deviceId)}">사이트 이동</button>
-          <button class="button device-link" type="button" data-device="${escapeHtml(deviceId)}">기존 장비와 이력 연결</button>
+          <button class="button device-move" type="button" data-perm="manage" data-device="${escapeHtml(deviceId)}">사이트 이동</button>
+          <button class="button device-link" type="button" data-perm="manage" data-device="${escapeHtml(deviceId)}">기존 장비와 이력 연결</button>
         </div>
       </article>`;
     }).join("") || '<div class="empty-state compact">이 사이트에 저장된 장비가 없습니다.</div>';
@@ -869,7 +1350,7 @@ async function loadReports() {
       renderReport();
     }
   } catch (error) {
-    if (request !== libraryRequest) return;
+    if (request !== libraryRequest || error instanceof AuthRequiredError) return;
     serverAvailable = false;
     storageLine.textContent = "저장 위치: 로컬 서버 실행 후 확인 가능";
     library.innerHTML = `<div class="empty-state compact">서버 연결 실패: ${escapeHtml(error.message)}<br>server.py 실행 상태를 확인하세요.</div>`;
@@ -882,7 +1363,7 @@ function reportRow(item, label) {
       <strong>${label} · ${escapeHtml(displayTime(item.savedAt))}</strong>
       <small>${escapeHtml(item.nodes)} nodes / ${escapeHtml(item.volumes)} volumes / ${escapeHtml(item.disks)} disks</small>
     </button>
-    <button class="icon-button icon-button--danger report-delete" type="button" aria-label="${escapeHtml(item.cluster)} ${label} 리포트 삭제" data-file="${escapeHtml(item.file)}" data-cluster="${escapeHtml(item.cluster)}">삭제</button>
+    <button class="icon-button icon-button--danger report-delete" type="button" data-perm="delete" aria-label="${escapeHtml(item.cluster)} ${label} 리포트 삭제" data-file="${escapeHtml(item.file)}" data-cluster="${escapeHtml(item.cluster)}">삭제</button>
   </div>`;
 }
 
@@ -893,6 +1374,7 @@ async function openReport(filename) {
   if (request !== reportRequest || siteId !== selectedSiteId || data.siteId !== selectedSiteId) return;
   report = normalizeReport(data);
   Object.keys(tableState).forEach((key) => delete tableState[key]);
+  comparisonFilter = null;
   renderReport();
   document.querySelectorAll(".device-card").forEach((card) => card.classList.toggle("is-selected", card.dataset.device === data.deviceId));
 }
@@ -1014,6 +1496,7 @@ function wireInteractions() {
       });
       if (!response.ok) {
         const payload = await response.json().catch(() => ({}));
+        if (response.status === 401) { showAuthScreen(payload.error); return; }
         throw new Error(payload.error || response.statusText);
       }
       const blob = await response.blob();
@@ -1095,7 +1578,15 @@ function wireInteractions() {
 async function init() {
   renderReport();
   wireInteractions();
-  await loadReports();
+  wireAuth();
+  try {
+    const me = await fetchJson("api/auth/me");
+    permissionLabels = me.permissions;
+    requestablePermissions = me.requestable;
+    await startSession(me.user);
+  } catch (error) {
+    showAuthScreen(error.message === "로그인이 필요합니다." ? "" : error.message);
+  }
 }
 
 init();
