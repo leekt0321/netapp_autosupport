@@ -1751,3 +1751,33 @@ dialog::backdrop {
   .shell { width: 100%; margin: 0; padding: 0; }
   .section, .mast { box-shadow: none; break-inside: avoid-page; }
 }
+
+/* Link back to the integrated platform (top of the rail). */
+.rail .rail__back {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  margin-bottom: calc(var(--space-sm) - var(--space-xl));
+  padding: 5px 10px;
+  border: 1px solid oklch(1 0 0 / 0.14);
+  border-radius: var(--radius-sm);
+  color: var(--rail-ink);
+  font-size: 0.78rem;
+  font-weight: 650;
+  text-decoration: none;
+  transition: background-color 0.15s, color 0.15s, border-color 0.15s;
+}
+
+.rail .rail__back:hover {
+  background: var(--rail-hover);
+  border-color: oklch(1 0 0 / 0.24);
+  color: white;
+}
+
+.rail .rail__back:focus-visible { outline: none; box-shadow: var(--ring); }
+.rail .rail__back::before { display: none; }
+
+@media (max-width: 900px) {
+  .rail .rail__back { margin-bottom: 0; align-self: center; flex: 0 0 auto; }
+}
