@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import re
 import shutil
 import sqlite3
 import threading
@@ -207,6 +208,7 @@ class Inventory:
         self.database = reports_dir / "inventory.sqlite3"
         self.lock = threading.RLock()
         self.initialized = False
+        self.summary_cache = {}  # snapshot id -> 통합 플랫폼용 요약 (스냅샷 내용은 바뀌지 않음)
 
     @contextmanager
     def transaction(self):
@@ -235,7 +237,15 @@ class Inventory:
                 db.execute("CREATE TABLE IF NOT EXISTS snapshots (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, device_id TEXT NOT NULL REFERENCES devices(id), created_at TEXT NOT NULL, payload TEXT NOT NULL)")
                 db.execute("CREATE INDEX IF NOT EXISTS snapshots_device ON snapshots(device_id,created_at,seq)")
                 db.execute("CREATE TABLE IF NOT EXISTS imports (filename TEXT PRIMARY KEY, digest TEXT NOT NULL)")
-                db.execute("INSERT OR IGNORE INTO sites VALUES (?,?,?)", (UNASSIGNED, "미분류", now()))
+                db.execute("INSERT OR IGNORE INTO sites(id,name,created_at) VALUES (?,?,?)", (UNASSIGNED, "미분류", now()))
+                # 팀 → 사이트 트리, 사이트별 총 장비 대수, 통합 플랫폼 설정
+                db.execute("CREATE TABLE IF NOT EXISTS teams (id TEXT PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE, created_at TEXT NOT NULL)")
+                columns = {row[1] for row in db.execute("PRAGMA table_info(sites)")}
+                if "team_id" not in columns:
+                    db.execute("ALTER TABLE sites ADD COLUMN team_id TEXT REFERENCES teams(id)")
+                if "expected_devices" not in columns:
+                    db.execute("ALTER TABLE sites ADD COLUMN expected_devices INTEGER")
+                db.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             self._migrate_legacy()
             self.initialized = True
 
@@ -290,30 +300,105 @@ class Inventory:
             raise ValueError("사이트 이름을 1~100자로 입력하세요.")
         return name.strip()
 
+    @staticmethod
+    def _team(db, team_id):
+        team = db.execute("SELECT * FROM teams WHERE id=?", (team_id,)).fetchone()
+        if not team:
+            raise ValueError("팀을 찾을 수 없습니다.")
+        return team
+
+    @staticmethod
+    def _expected(value):
+        """사이트의 총 장비 대수. 비워 두면 미지정(None)."""
+        if value in (None, ""):
+            return None
+        if isinstance(value, bool):
+            raise ValueError("총 장비 대수는 0~9999 사이의 숫자로 입력하세요.")
+        try:
+            number = int(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("총 장비 대수는 0~9999 사이의 숫자로 입력하세요.") from exc
+        if isinstance(value, float) and value != number or not 0 <= number <= 9999:
+            raise ValueError("총 장비 대수는 0~9999 사이의 숫자로 입력하세요.")
+        return number
+
     def sites(self):
         self.ensure()
         with self.lock, self.transaction() as db:
             return [dict(row) for row in db.execute(
-                "SELECT s.id,s.name,COUNT(DISTINCT d.id) AS devices,COUNT(r.id) AS reports FROM sites s "
+                "SELECT s.id,s.name,s.team_id AS teamId,t.name AS teamName,s.expected_devices AS expectedDevices,"
+                "COUNT(DISTINCT d.id) AS devices,COUNT(r.id) AS reports FROM sites s "
+                "LEFT JOIN teams t ON t.id=s.team_id "
                 "LEFT JOIN devices d ON d.site_id=s.id LEFT JOIN snapshots r ON r.device_id=d.id "
                 "GROUP BY s.id ORDER BY s.id != ?,s.name", (UNASSIGNED,))]
 
-    def save_site(self, name, site_id=None):
+    _KEEP = object()
+
+    def save_site(self, name=None, site_id=None, team_id=_KEEP, expected_devices=_KEEP):
+        """사이트 추가/수정. 수정 시 넘기지 않은 항목(name=None, _KEEP)은 그대로 둔다."""
         self.ensure()
-        name = self._name(name)
+        if name is not None or not site_id:
+            name = self._name(name)
         with self.lock, self.transaction() as db:
+            if team_id is not self._KEEP:
+                team_id = team_id or None
+                if team_id:
+                    self._team(db, team_id)
+            if expected_devices is not self._KEEP:
+                expected_devices = self._expected(expected_devices)
             try:
                 if site_id:
                     self._site(db, site_id)
-                    if site_id == UNASSIGNED:
-                        raise ValueError("미분류 사이트의 이름은 변경할 수 없습니다.")
-                    db.execute("UPDATE sites SET name=? WHERE id=?", (name, site_id))
+                    if site_id == UNASSIGNED and (name is not None or team_id is not self._KEEP):
+                        raise ValueError("미분류 사이트의 이름과 팀은 변경할 수 없습니다.")
+                    if name is not None:
+                        db.execute("UPDATE sites SET name=? WHERE id=?", (name, site_id))
+                    if team_id is not self._KEEP:
+                        db.execute("UPDATE sites SET team_id=? WHERE id=?", (team_id, site_id))
+                    if expected_devices is not self._KEEP:
+                        db.execute("UPDATE sites SET expected_devices=? WHERE id=?", (expected_devices, site_id))
                 else:
                     site_id = uuid.uuid4().hex
-                    db.execute("INSERT INTO sites VALUES (?,?,?)", (site_id, name, now()))
+                    db.execute("INSERT INTO sites(id,name,created_at,team_id,expected_devices) VALUES (?,?,?,?,?)",
+                               (site_id, name, now(), None if team_id is self._KEEP else team_id,
+                                None if expected_devices is self._KEEP else expected_devices))
             except sqlite3.IntegrityError as exc:
                 raise ValueError("같은 이름의 사이트가 이미 있습니다.") from exc
-        return {"id": site_id, "name": name}
+            row = db.execute("SELECT name,team_id,expected_devices FROM sites WHERE id=?", (site_id,)).fetchone()
+        return {"id": site_id, "name": row["name"], "teamId": row["team_id"], "expectedDevices": row["expected_devices"]}
+
+    # ── 팀 ──
+    def teams(self):
+        self.ensure()
+        with self.lock, self.transaction() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT t.id,t.name,COUNT(s.id) AS sites FROM teams t LEFT JOIN sites s ON s.team_id=t.id "
+                "GROUP BY t.id ORDER BY t.name")]
+
+    def save_team(self, name, team_id=None):
+        self.ensure()
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > 50:
+            raise ValueError("팀 이름을 1~50자로 입력하세요.")
+        name = name.strip()
+        with self.lock, self.transaction() as db:
+            try:
+                if team_id:
+                    self._team(db, team_id)
+                    db.execute("UPDATE teams SET name=? WHERE id=?", (name, team_id))
+                else:
+                    team_id = uuid.uuid4().hex
+                    db.execute("INSERT INTO teams VALUES (?,?,?)", (team_id, name, now()))
+            except sqlite3.IntegrityError as exc:
+                raise ValueError("같은 이름의 팀이 이미 있습니다.") from exc
+        return {"id": team_id, "name": name}
+
+    def delete_team(self, team_id):
+        self.ensure()
+        with self.lock, self.transaction() as db:
+            self._team(db, team_id)
+            if db.execute("SELECT 1 FROM sites WHERE team_id=?", (team_id,)).fetchone():
+                raise ValueError("사이트가 있는 팀입니다. 사이트를 다른 팀으로 옮기거나 삭제한 후 삭제하세요.")
+            db.execute("DELETE FROM teams WHERE id=?", (team_id,))
 
     def delete_site(self, site_id):
         self.ensure()
@@ -481,6 +566,7 @@ class Inventory:
                             refresh_snmp(payload)
                         if apply:
                             db.execute("UPDATE snapshots SET payload=? WHERE id=?", (json.dumps(payload, ensure_ascii=False), row["id"]))
+                            self.summary_cache.pop(row["id"], None)
                         updated += 1
                         nodes_updated += count
             return {"snapshots": updated, "nodes": nodes_updated, "backup": str(backup) if backup else None, "applied": apply}
@@ -529,3 +615,159 @@ class Inventory:
             db.execute("DELETE FROM devices WHERE id=?", (source_id,))
             self._prune(db, target_id)
         return target_id
+
+    # ── 통합 플랫폼용 (대시보드 · 버전 기준 · 전역 검색) ──
+    SETTING_KEYS = {"ontapBaseline", "spFirmwareBaseline"}
+
+    def settings(self):
+        self.ensure()
+        with self.lock, self.transaction() as db:
+            stored = {row["key"]: row["value"] for row in db.execute("SELECT key,value FROM settings")}
+        return {key: stored.get(key, "") for key in sorted(self.SETTING_KEYS)}
+
+    def save_settings(self, data):
+        self.ensure()
+        if not isinstance(data, dict):
+            raise ValueError("설정 형식이 올바르지 않습니다.")
+        values = {}
+        for key in self.SETTING_KEYS & data.keys():
+            value = data[key]
+            value = "" if value is None else str(value).strip()
+            if value and not VERSION_INPUT_RE.fullmatch(value):
+                raise ValueError("버전은 9.13.1P5 또는 13.13 같은 형식으로 입력하세요.")
+            values[key] = value
+        with self.lock, self.transaction() as db:
+            for key, value in values.items():
+                db.execute("INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+        return self.settings()
+
+    def _latest_summaries(self, db):
+        """장비별 최신 스냅샷 요약. 스냅샷은 불변이라 id 기준으로 캐시한다."""
+        rows = db.execute(
+            "SELECT d.id AS device_id,d.site_id,r.id AS snapshot_id,r.created_at FROM devices d "
+            "JOIN snapshots r ON r.seq=(SELECT seq FROM snapshots WHERE device_id=d.id ORDER BY created_at DESC,seq DESC LIMIT 1)").fetchall()
+        result = []
+        for row in rows:
+            summary = self.summary_cache.get(row["snapshot_id"])
+            if summary is None:
+                payload = json.loads(db.execute("SELECT payload FROM snapshots WHERE id=?", (row["snapshot_id"],)).fetchone()[0])
+                summary = platform_summary(payload)
+                self.summary_cache[row["snapshot_id"]] = summary
+            result.append((row, summary))
+        live = {row["snapshot_id"] for row, _ in result}
+        for stale in set(self.summary_cache) - live:
+            self.summary_cache.pop(stale, None)
+        return result
+
+    def overview(self):
+        self.ensure()
+        settings = self.settings()
+        ontap_base = version_key(settings["ontapBaseline"]) if settings["ontapBaseline"] else None
+        sp_base = version_key(settings["spFirmwareBaseline"]) if settings["spFirmwareBaseline"] else None
+        with self.lock, self.transaction() as db:
+            teams = [dict(row) for row in db.execute("SELECT id,name FROM teams ORDER BY name")]
+            sites = {row["id"]: {"id": row["id"], "name": row["name"], "teamId": row["team_id"],
+                                 "expectedDevices": row["expected_devices"], "devices": []}
+                     for row in db.execute("SELECT id,name,team_id,expected_devices FROM sites ORDER BY id != ?,name", (UNASSIGNED,))}
+            for row, summary in self._latest_summaries(db):
+                device = {key: value for key, value in summary.items() if key != "terms"}
+                device.update({"deviceId": row["device_id"], "reportFile": row["snapshot_id"] + ".json",
+                               "savedAt": row["created_at"]})
+                device["ontapBelow"] = bool(ontap_base and device["ontap"] != "-" and version_key(device["ontap"]) < ontap_base)
+                for node in device["nodes"]:
+                    node["spBelow"] = bool(sp_base and node["spFirmware"] not in ("", "-") and version_key(node["spFirmware"]) < sp_base)
+                device["spBelow"] = any(node["spBelow"] for node in device["nodes"])
+                sites[row["site_id"]]["devices"].append(device)
+        for site in sites.values():
+            site["devices"].sort(key=lambda item: (item["cluster"], item["chassisId"]))
+            site["uploadedDevices"] = len(site["devices"])
+        return {"generatedAt": now(), "settings": settings, "teams": teams, "sites": list(sites.values())}
+
+    def search(self, query, limit=50):
+        self.ensure()
+        query = (query or "").strip().lower()
+        if len(query) < 2:
+            raise ValueError("검색어를 2자 이상 입력하세요.")
+        with self.lock, self.transaction() as db:
+            site_rows = {row["id"]: row for row in db.execute(
+                "SELECT s.id,s.name,t.name AS team FROM sites s LEFT JOIN teams t ON t.id=s.team_id")}
+            results = []
+            for row, summary in self._latest_summaries(db):
+                matches = [{"field": label, "value": value} for label, value in summary["terms"] if query in value.lower()]
+                if not matches:
+                    continue
+                site = site_rows[row["site_id"]]
+                results.append({"deviceId": row["device_id"], "reportFile": row["snapshot_id"] + ".json",
+                                "siteId": site["id"], "siteName": site["name"], "teamName": site["team"] or "",
+                                "cluster": summary["cluster"], "chassisId": summary["chassisId"],
+                                "models": summary["models"], "matchCount": len(matches), "matches": matches[:6]})
+        results.sort(key=lambda item: (item["teamName"], item["siteName"], item["cluster"]))
+        return {"query": query, "total": len(results), "results": results[:limit]}
+
+
+VERSION_INPUT_RE = re.compile(r"\d+(\.\d+){0,3}([A-Za-z]{1,3}\d{0,3})?")
+VERSION_RE = re.compile(r"(\d+(?:\.\d+){0,3})\s*([A-Za-z]{1,3})?\s*(\d{0,3})")
+
+
+def ontap_short(value) -> str:
+    """'NetApp Release 9.17.1P12: Fri Oct ...' -> '9.17.1P12'."""
+    match = re.search(r"(\d+\.\d+(?:\.\d+)?(?:[A-Za-z]+\d*)?)", str(value or ""))
+    return match.group(1) if match else "-"
+
+
+def version_key(value) -> tuple:
+    """버전 비교 키. 9.13.1 < 9.13.1P1 < 9.13.1P10 < 9.14.0, RC/X 등은 같은 번호의 정식판보다 낮게 본다."""
+    match = VERSION_RE.search(str(value or ""))
+    if not match:
+        return ((0,), 0, 0)
+    numbers = tuple(int(part) for part in match.group(1).split("."))
+    numbers += (0,) * (4 - len(numbers))
+    suffix, serial = (match.group(2) or "").upper(), int(match.group(3) or 0)
+    rank = 0 if not suffix else 1 if suffix == "P" else -1
+    return (numbers, rank, serial)
+
+
+def platform_summary(payload: dict) -> dict:
+    nodes = []
+    for node in payload.get("nodes", []):
+        nodes.append({"hostname": node.get("hostname", "-"), "serial": node.get("serial", "-"),
+                      "model": node.get("model", "-"), "ontap": ontap_short(node.get("ontap")),
+                      "spFirmware": str(node.get("spFirmware") or "-"), "spType": node.get("spType") or "SP",
+                      "carried": bool(node.get("carriedForward"))})
+    cluster = payload.get("cluster", {})
+    ontap = ontap_short(cluster.get("ontap"))
+    if ontap == "-":
+        ontap = next((node["ontap"] for node in nodes if node["ontap"] != "-"), "-")
+    collected = [node.get("ntp", {}).get("collectedAt") for node in payload.get("nodes", [])
+                 if not node.get("carriedForward")]
+    collected = sorted(value for value in collected if value)
+    models = sorted({node["model"] for node in nodes if node["model"] not in ("", "-")})
+
+    terms = []
+
+    def term(label, value):
+        value = str(value or "").strip()
+        if value and value != "-" and (label, value) not in terms:
+            terms.append((label, value))
+
+    term("클러스터", cluster.get("name"))
+    term("Chassis ID", payload.get("chassisId"))
+    term("Cluster UUID", cluster.get("uuid"))
+    for node in payload.get("nodes", []):
+        term("hostname", node.get("hostname"))
+        term("시리얼", node.get("serial"))
+        term("System ID", node.get("systemId"))
+        term("모델", node.get("model"))
+        term("SP IP", node.get("spIp"))
+    management = cluster.get("management", {})
+    for row in management.get("cluster", []) + management.get("nodes", []):
+        term("관리 IP", row.get("ip"))
+    for row in payload.get("networkInterfaces", []):
+        term("LIF IP", row.get("address"))
+        term("SVM", row.get("vserver"))
+    for row in payload.get("volumes", []):
+        term("볼륨", f"{row.get('vserver', '-')}:{row.get('volume', '-')}")
+    return {"cluster": cluster.get("name", "-") or "-", "chassisId": payload.get("chassisId", ""),
+            "ontap": ontap, "models": models, "nodes": nodes,
+            "collectedAt": collected[-1] if collected else "", "generatedAt": payload.get("generatedAt", ""),
+            "terms": terms}

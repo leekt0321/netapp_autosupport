@@ -2,11 +2,19 @@ let report = normalizeReport({});
 let serverAvailable = false;
 const tableState = {};
 let sites = [];
+let teams = [];
 let savedReports = [];
 let selectedSiteId = "unassigned";
 try { selectedSiteId = localStorage.getItem("asup.siteId") || "unassigned"; } catch {}
 let libraryRequest = 0;
 let editingSiteId = null;
+let editingTeamId = null;
+let collapsedTeams = new Set();
+try { collapsedTeams = new Set(JSON.parse(localStorage.getItem("asup.collapsedTeams") || "[]")); } catch {}
+// 통합 플랫폼에서 ?site=…&report=… 로 들어오면 해당 사이트·리포트를 바로 연다
+const deepLink = new URLSearchParams(location.search);
+let pendingReportFile = deepLink.get("report");
+if (deepLink.get("site")) selectedSiteId = deepLink.get("site");
 let deviceAction = null;
 let reportRequest = 0;
 let comparisonFilter = null;
@@ -1048,21 +1056,22 @@ async function loadReports() {
   const library = $("#reportLibrary");
   const storageLine = $("#storagePathLine");
   try {
-    const [siteList, storage] = await Promise.all([fetchJson("api/sites"), fetchJson("api/storage")]);
+    const [siteList, teamList, storage] = await Promise.all([fetchJson("api/sites"), fetchJson("api/teams"), fetchJson("api/storage")]);
     if (request !== libraryRequest) return;
     sites = siteList;
+    teams = teamList;
     if (!sites.some((site) => site.id === selectedSiteId)) selectedSiteId = "unassigned";
     const siteId = selectedSiteId;
     const reports = await fetchJson(`api/reports?siteId=${encodeURIComponent(siteId)}`);
     if (request !== libraryRequest || selectedSiteId !== siteId) return;
     savedReports = reports;
     serverAvailable = true;
-    $("#siteSelect").innerHTML = sites.map((site) => `<option value="${escapeHtml(site.id)}">${escapeHtml(site.name)} (${site.devices}대)</option>`).join("");
-    $("#siteSelect").value = siteId;
-    $("#renameSiteButton").disabled = siteId === "unassigned";
+    renderSiteTree();
+    $("#editSiteButton").disabled = siteId === "unassigned";
     $("#deleteSiteButton").disabled = siteId === "unassigned";
     const site = sites.find((item) => item.id === siteId);
-    $("#siteSummary").textContent = `${site.devices}대 / ${site.reports}개 이력 · 현재 조회: ${site.name}`;
+    $("#libraryTitle").textContent = siteLabel(site);
+    $("#siteSummary").textContent = `장비 ${deviceRatio(site)} · 이력 ${site.reports}개`;
     storageLine.textContent = `장비별 최신본 + 이전 10개 보관 / 저장 위치: ${storage.reportsDir}`;
     const groups = new Map();
     for (const item of reports) {
@@ -1095,7 +1104,11 @@ async function loadReports() {
     });
     library.querySelectorAll(".device-move").forEach((item) => item.addEventListener("click", () => openDeviceDialog(item.dataset.device, "move")));
     library.querySelectorAll(".device-link").forEach((item) => item.addEventListener("click", () => openDeviceDialog(item.dataset.device, "link")));
-    if (!reports.some((item) => item.id === report.id)) {
+    const pending = pendingReportFile && reports.find((item) => item.file === pendingReportFile);
+    pendingReportFile = null;
+    if (pending) {
+      await openReport(pending.file);
+    } else if (!reports.some((item) => item.id === report.id)) {
       if (reports.length) await openReport(reports[0].file);
       else { report = normalizeReport({}); renderReport(); }
     } else {
@@ -1108,6 +1121,110 @@ async function loadReports() {
     storageLine.textContent = "저장 위치: 로컬 서버 실행 후 확인 가능";
     library.innerHTML = `<div class="empty-state compact">서버 연결 실패: ${escapeHtml(error.message)}<br>server.py 실행 상태를 확인하세요.</div>`;
   }
+}
+
+/* ── 팀 → 사이트 트리 ── */
+function deviceRatio(site) {
+  if (!site) return "-";
+  return site.expectedDevices == null ? `${site.devices}대` : `${site.devices}/${site.expectedDevices}대`;
+}
+
+function ratioState(site) {
+  if (site.expectedDevices == null) return "";
+  if (site.devices === site.expectedDevices) return "is-full";
+  return site.devices > site.expectedDevices ? "is-over" : "is-short";
+}
+
+function siteLabel(site) {
+  if (!site) return "장비별 리포트 및 이력";
+  return site.teamName ? `${site.teamName} / ${site.name}` : site.name;
+}
+
+function siteButton(site) {
+  const state = ratioState(site);
+  const title = state === "is-over" ? "업로드된 장비가 총 장비 대수보다 많습니다" : state === "is-short" ? "아직 업로드하지 않은 장비가 있습니다" : "";
+  return `<li role="none"><button class="tree-site ${site.id === selectedSiteId ? "is-selected" : ""}" type="button" role="treeitem" data-site="${escapeHtml(site.id)}"
+    aria-current="${site.id === selectedSiteId ? "true" : "false"}">
+    <span class="tree-site__name">${escapeHtml(site.name)}</span>
+    <span class="tree-ratio ${state}" ${title ? `title="${title}"` : ""}>${escapeHtml(deviceRatio(site))}</span>
+  </button></li>`;
+}
+
+function renderSiteTree() {
+  const tree = $("#siteTree");
+  const unassigned = sites.find((site) => site.id === "unassigned");
+  const groups = teams.map((team) => ({ team, sites: sites.filter((site) => site.teamId === team.id) }));
+  const loose = sites.filter((site) => site.id !== "unassigned" && !site.teamId);
+  const icon = (path) => `<svg viewBox="0 0 24 24" aria-hidden="true">${path}</svg>`;
+  const teamBlock = ({ team, sites: members }) => {
+    const collapsed = collapsedTeams.has(team.id) && !members.some((site) => site.id === selectedSiteId);
+    const uploaded = members.reduce((sum, site) => sum + site.devices, 0);
+    const expected = members.every((site) => site.expectedDevices != null) && members.length
+      ? `${uploaded}/${members.reduce((sum, site) => sum + site.expectedDevices, 0)}대` : `${uploaded}대`;
+    return `<section class="tree-team ${collapsed ? "is-collapsed" : ""}" data-team="${escapeHtml(team.id)}">
+      <div class="tree-team__row">
+        <button class="tree-toggle" type="button" aria-expanded="${collapsed ? "false" : "true"}" data-toggle-team="${escapeHtml(team.id)}">
+          ${icon('<path d="m9 6 6 6-6 6"/>')}<strong>${escapeHtml(team.name)}</strong>
+          <span class="tree-count">${members.length}곳 · ${expected}</span>
+        </button>
+        <span class="tree-team__tools">
+          <button class="tree-icon" type="button" data-team-add-site="${escapeHtml(team.id)}" title="${escapeHtml(team.name)}에 사이트 추가" aria-label="${escapeHtml(team.name)}에 사이트 추가">${icon('<path d="M12 5v14M5 12h14"/>')}</button>
+          <button class="tree-icon" type="button" data-team-edit="${escapeHtml(team.id)}" title="팀 이름 수정" aria-label="${escapeHtml(team.name)} 이름 수정">${icon('<path d="M4 20h4L19 9l-4-4L4 16z"/>')}</button>
+          <button class="tree-icon tree-icon--danger" type="button" data-team-delete="${escapeHtml(team.id)}" title="팀 삭제" aria-label="${escapeHtml(team.name)} 삭제">${icon('<path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13"/>')}</button>
+        </span>
+      </div>
+      <ul class="tree-sites" role="group">${members.map(siteButton).join("") || '<li class="tree-empty">사이트 없음</li>'}</ul>
+    </section>`;
+  };
+  tree.innerHTML = `
+    ${unassigned ? `<ul class="tree-sites tree-sites--root" role="group">${siteButton(unassigned)}</ul>` : ""}
+    ${groups.map(teamBlock).join("")}
+    ${loose.length ? `<section class="tree-team tree-team--loose">
+      <div class="tree-team__row"><span class="tree-toggle is-static"><strong>팀 미지정</strong><span class="tree-count">${loose.length}곳</span></span></div>
+      <ul class="tree-sites" role="group">${loose.map(siteButton).join("")}</ul></section>` : ""}
+    ${teams.length ? "" : '<p class="tree-hint">팀을 추가한 뒤 사이트 설정에서 팀을 지정하면 팀별로 묶여 표시됩니다.</p>'}`;
+  tree.querySelectorAll("[data-site]").forEach((button) => button.addEventListener("click", () => selectSite(button.dataset.site)));
+  tree.querySelectorAll("[data-toggle-team]").forEach((button) => button.addEventListener("click", () => {
+    const id = button.dataset.toggleTeam;
+    const section = button.closest(".tree-team");
+    const collapsed = section.classList.toggle("is-collapsed");
+    button.setAttribute("aria-expanded", String(!collapsed));
+    collapsed ? collapsedTeams.add(id) : collapsedTeams.delete(id);
+    try { localStorage.setItem("asup.collapsedTeams", JSON.stringify([...collapsedTeams])); } catch {}
+  }));
+  tree.querySelectorAll("[data-team-add-site]").forEach((button) => button.addEventListener("click", () => openSiteDialog(false, button.dataset.teamAddSite)));
+  tree.querySelectorAll("[data-team-edit]").forEach((button) => button.addEventListener("click", () => openTeamDialog(button.dataset.teamEdit)));
+  tree.querySelectorAll("[data-team-delete]").forEach((button) => button.addEventListener("click", () => deleteTeam(button.dataset.teamDelete)));
+}
+
+async function selectSite(siteId) {
+  if (siteId === selectedSiteId) return;
+  selectedSiteId = siteId;
+  try { localStorage.setItem("asup.siteId", selectedSiteId); } catch {}
+  report = normalizeReport({});
+  renderReport();
+  await loadReports();
+}
+
+function openTeamDialog(teamId = null) {
+  editingTeamId = teamId;
+  const team = teams.find((item) => item.id === teamId);
+  $("#teamDialogTitle").textContent = team ? "팀 이름 수정" : "팀 추가";
+  $("#teamNameInput").value = team ? team.name : "";
+  $("#teamDialogError").textContent = "";
+  $("#teamDialog").showModal();
+  $("#teamNameInput").focus();
+}
+
+async function deleteTeam(teamId) {
+  const team = teams.find((item) => item.id === teamId);
+  if (!team || !window.confirm(`${team.name} 팀을 삭제할까요? 사이트가 남아 있으면 삭제되지 않습니다.`)) return;
+  try {
+    await fetchJson(`api/teams/${encodeURIComponent(teamId)}`, { method: "DELETE" });
+    collapsedTeams.delete(teamId);
+    await loadReports();
+    $("#uploadStatus").textContent = `팀 삭제 완료: ${team.name}`;
+  } catch (error) { $("#uploadStatus").textContent = error.message; }
 }
 
 function reportRow(item, label) {
@@ -1132,10 +1249,14 @@ async function openReport(filename) {
   document.querySelectorAll(".device-card").forEach((card) => card.classList.toggle("is-selected", card.dataset.device === data.deviceId));
 }
 
-function openSiteDialog(edit = false) {
+function openSiteDialog(edit = false, teamId = "") {
   editingSiteId = edit ? selectedSiteId : null;
-  $("#siteDialogTitle").textContent = edit ? "사이트 이름 수정" : "사이트 추가";
-  $("#siteNameInput").value = edit ? sites.find((site) => site.id === selectedSiteId)?.name || "" : "";
+  const site = edit ? sites.find((item) => item.id === selectedSiteId) : null;
+  $("#siteDialogTitle").textContent = edit ? "사이트 설정" : "사이트 추가";
+  $("#siteNameInput").value = site?.name || "";
+  $("#siteTeamSelect").innerHTML = '<option value="">팀 미지정</option>' + teams.map((team) => `<option value="${escapeHtml(team.id)}">${escapeHtml(team.name)}</option>`).join("");
+  $("#siteTeamSelect").value = site ? site.teamId || "" : teamId || "";
+  $("#siteExpectedInput").value = site?.expectedDevices ?? "";
   $("#siteDialogError").textContent = "";
   $("#siteDialog").showModal();
   $("#siteNameInput").focus();
@@ -1152,7 +1273,7 @@ async function openDeviceDialog(deviceId, action) {
     catch (error) { $("#uploadStatus").textContent = error.message; return; }
   }
   const devices = [...new Map(candidates.filter((item) => item.deviceId !== deviceId).map((item) => [item.deviceId, item])).values()];
-  const options = action === "move" ? sites.filter((site) => site.id !== selectedSiteId).map((site) => [site.id, site.name]) : devices.map((item) => [item.deviceId, `${sites.find((site) => site.id === item.siteId)?.name || "미분류"} / ${item.cluster} / ${item.chassisId || "식별 정보 없음"} / ${item.hostnames.join(", ")}`]);
+  const options = action === "move" ? sites.filter((site) => site.id !== selectedSiteId).map((site) => [site.id, siteLabel(site)]) : devices.map((item) => [item.deviceId, `${siteLabel(sites.find((site) => site.id === item.siteId)) || "미분류"} / ${item.cluster} / ${item.chassisId || "식별 정보 없음"} / ${item.hostnames.join(", ")}`]);
   $("#deviceTargetSelect").innerHTML = '<option value="" disabled selected>대상을 선택하세요</option>' + options.map(([id, label]) => `<option value="${escapeHtml(id)}">${escapeHtml(label)}</option>`).join("");
   $("#deviceDialogError").textContent = options.length ? "" : "선택 가능한 대상이 없습니다. 사이트를 추가하거나 연결할 장비를 먼저 등록하세요.";
   $("#deviceForm button[type=submit]").disabled = !options.length;
@@ -1190,7 +1311,6 @@ async function uploadFiles(event) {
   folderFiles.forEach((file) => formData.append("files", file, file.webkitRelativePath || file.name));
 
   $("#uploadButton").disabled = true;
-  $("#siteSelect").disabled = true;
   $("#uploadStatus").textContent = "업로드 및 분석 중입니다. Chassis ID로 소속 사이트를 자동으로 찾습니다.";
   try {
     const payload = await fetchJson("api/upload", { method: "POST", body: formData });
@@ -1212,7 +1332,6 @@ async function uploadFiles(event) {
     $("#uploadStatus").textContent = `분석 실패: ${error.message}`;
   } finally {
     $("#uploadButton").disabled = false;
-    $("#siteSelect").disabled = false;
   }
 }
 
@@ -1265,24 +1384,35 @@ function wireInteractions() {
   });
   $("#uploadForm").addEventListener("submit", uploadFiles);
   $("#refreshReportsButton").addEventListener("click", loadReports);
-  $("#siteSelect").addEventListener("change", async (event) => {
-    selectedSiteId = event.target.value;
-    try { localStorage.setItem("asup.siteId", selectedSiteId); } catch {}
-    report = normalizeReport({});
-    renderReport();
-    await loadReports();
-  });
   $("#createSiteButton").addEventListener("click", () => openSiteDialog());
-  $("#renameSiteButton").addEventListener("click", () => openSiteDialog(true));
+  $("#editSiteButton").addEventListener("click", () => openSiteDialog(true));
+  $("#createTeamButton").addEventListener("click", () => openTeamDialog());
+  $("#teamForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const button = $("#teamForm button[type=submit]");
+    button.disabled = true;
+    try {
+      const result = await fetchJson(editingTeamId ? `api/teams/${encodeURIComponent(editingTeamId)}` : "api/teams", {
+        method: editingTeamId ? "PATCH" : "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: $("#teamNameInput").value }),
+      });
+      $("#teamDialog").close();
+      await loadReports();
+      $("#uploadStatus").textContent = `팀 저장 완료: ${result.name}`;
+    } catch (error) { $("#teamDialogError").textContent = error.message; }
+    finally { button.disabled = false; }
+  });
   document.querySelectorAll("[data-close-dialog]").forEach((button) => button.addEventListener("click", () => $(`#${button.dataset.closeDialog}`).close()));
   $("#siteForm").addEventListener("submit", async (event) => {
     event.preventDefault();
     const button = $("#siteForm button[type=submit]");
     button.disabled = true;
     try {
+      const expected = $("#siteExpectedInput").value.trim();
       const result = await fetchJson(editingSiteId ? `api/sites/${editingSiteId}` : "api/sites", {
         method: editingSiteId ? "PATCH" : "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: $("#siteNameInput").value }),
+        body: JSON.stringify({ name: $("#siteNameInput").value, teamId: $("#siteTeamSelect").value || null,
+                               expectedDevices: expected === "" ? null : Number(expected) }),
       });
       selectedSiteId = result.id;
       try { localStorage.setItem("asup.siteId", selectedSiteId); } catch {}

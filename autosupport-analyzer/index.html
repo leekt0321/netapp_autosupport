@@ -64,37 +64,45 @@
           <h2>업로드 및 저장</h2>
           <p>고객사별 장비 관리 · 샤시별 최신본과 이전 이력 10개 보관</p>
         </div>
-        <div class="site-toolbar">
-          <label class="site-field" for="siteSelect">조회할 사이트 (고객사)
-            <select id="siteSelect"><option value="unassigned">미분류</option></select>
+        <form id="uploadForm" class="upload-panel">
+          <p class="subtle upload-note" style="grid-column: 1 / -1">업로드는 Chassis ID로 기존 소속 사이트에 자동 저장됩니다. 등록된 장비가 없으면 미분류로 저장됩니다.</p>
+          <label class="drop-zone">
+            <span>AutoSupport 압축 파일</span>
+            <strong>.7z 또는 .zip 여러 개 선택</strong>
+            <input id="archiveInput" name="files" type="file" multiple accept=".7z,.zip" />
           </label>
-          <button class="button" id="createSiteButton" type="button">사이트 추가</button>
-          <button class="button" id="renameSiteButton" type="button">이름 수정</button>
-          <button class="button" id="deleteSiteButton" type="button">사이트 삭제</button>
-          <span class="subtle" id="siteSummary" aria-live="polite"></span>
-        </div>
-        <div class="ingest-grid">
-          <form id="uploadForm" class="upload-panel">
-            <p class="subtle upload-note" style="grid-column: 1 / -1">업로드는 Chassis ID로 기존 소속 사이트에 자동 저장됩니다. 등록된 장비가 없으면 미분류로 저장됩니다.</p>
-            <label class="drop-zone">
-              <span>AutoSupport 압축 파일</span>
-              <strong>.7z 또는 .zip 여러 개 선택</strong>
-              <input id="archiveInput" name="files" type="file" multiple accept=".7z,.zip" />
-            </label>
-            <label class="drop-zone">
-              <span>압축 해제된 폴더</span>
-              <strong>system-info.xml이 들어있는 폴더 선택</strong>
-              <input id="folderInput" name="folderFiles" type="file" webkitdirectory multiple />
-            </label>
-            <div class="upload-actions">
-              <button class="button button--dark" id="uploadButton" type="submit">분석하고 JSON 저장</button>
-              <p id="uploadStatus" class="subtle" role="status">로컬 서버 실행 시 업로드 기능을 사용할 수 있습니다.</p>
+          <label class="drop-zone">
+            <span>압축 해제된 폴더</span>
+            <strong>system-info.xml이 들어있는 폴더 선택</strong>
+            <input id="folderInput" name="folderFiles" type="file" webkitdirectory multiple />
+          </label>
+          <div class="upload-actions">
+            <button class="button button--dark" id="uploadButton" type="submit">분석하고 JSON 저장</button>
+            <p id="uploadStatus" class="subtle" role="status">로컬 서버 실행 시 업로드 기능을 사용할 수 있습니다.</p>
+          </div>
+        </form>
+        <div class="site-browser">
+          <nav class="site-tree" aria-label="팀 및 사이트">
+            <div class="site-tree__head">
+              <h3>팀 / 사이트</h3>
+              <div class="site-tree__actions">
+                <button class="button" id="createTeamButton" type="button">팀 추가</button>
+                <button class="button" id="createSiteButton" type="button">사이트 추가</button>
+              </div>
             </div>
-          </form>
+            <div id="siteTree" class="site-tree__list"></div>
+          </nav>
           <aside class="library">
             <div class="library__head">
-              <h3>장비별 리포트 및 이력</h3>
-              <button class="button" id="refreshReportsButton" type="button">새로고침</button>
+              <div class="library__title">
+                <h3 id="libraryTitle">장비별 리포트 및 이력</h3>
+                <p class="subtle" id="siteSummary" aria-live="polite"></p>
+              </div>
+              <div class="library__tools">
+                <button class="button" id="editSiteButton" type="button">사이트 설정</button>
+                <button class="button" id="deleteSiteButton" type="button">사이트 삭제</button>
+                <button class="button" id="refreshReportsButton" type="button">새로고침</button>
+              </div>
             </div>
             <p class="storage-path" id="storagePathLine">저장 위치 확인 중...</p>
             <div id="reportLibrary" class="report-library"></div>
@@ -355,9 +363,23 @@
       <form id="siteForm" class="dialog-form">
         <h2 id="siteDialogTitle">사이트 추가</h2>
         <label class="site-field">고객사 이름<input id="siteNameInput" required maxlength="100" autocomplete="off" /></label>
+        <label class="site-field">소속 팀<select id="siteTeamSelect"></select></label>
+        <label class="site-field">총 장비 대수 <small class="field-hint">비워 두면 업로드된 대수만 표시합니다. 예: 7 → 업로드 5대면 5/7</small>
+          <input id="siteExpectedInput" type="number" min="0" max="9999" step="1" inputmode="numeric" placeholder="미지정" /></label>
         <p id="siteDialogError" class="subtle" role="alert"></p>
         <div class="dialog-actions">
           <button class="button" type="button" data-close-dialog="siteDialog">취소</button>
+          <button class="button button--dark" type="submit">저장</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="teamDialog">
+      <form id="teamForm" class="dialog-form">
+        <h2 id="teamDialogTitle">팀 추가</h2>
+        <label class="site-field">팀 이름<input id="teamNameInput" required maxlength="50" autocomplete="off" placeholder="예: 1팀" /></label>
+        <p id="teamDialogError" class="subtle" role="alert"></p>
+        <div class="dialog-actions">
+          <button class="button" type="button" data-close-dialog="teamDialog">취소</button>
           <button class="button button--dark" type="submit">저장</button>
         </div>
       </form>

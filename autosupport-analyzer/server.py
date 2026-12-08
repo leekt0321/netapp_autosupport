@@ -244,6 +244,19 @@ class Handler(SimpleHTTPRequestHandler):
         if path == "/api/sites":
             self.send_json(inventory.sites())
             return
+        if path == "/api/teams":
+            self.send_json(inventory.teams())
+            return
+        # 통합 플랫폼(192.168.0.102)이 /autosupport/ 경로로 읽어 가는 조회 API
+        if path == "/api/platform/overview":
+            self.send_json(inventory.overview())
+            return
+        if path == "/api/platform/search":
+            self.send_json(inventory.search(parse_qs(parsed.query).get("q", [""])[0]))
+            return
+        if path == "/api/settings":
+            self.send_json(inventory.settings())
+            return
         if path == "/api/reports":
             site_id = parse_qs(parsed.query).get("siteId", [None])[0]
             self.send_json(inventory.reports(site_id))
@@ -269,7 +282,12 @@ class Handler(SimpleHTTPRequestHandler):
         self.check_origin()
         path = urlparse(self.path).path
         if path == "/api/sites":
-            self.send_json(inventory.save_site(self.read_json().get("name")), HTTPStatus.CREATED)
+            data = self.read_json()
+            self.send_json(inventory.save_site(data.get("name"), team_id=data.get("teamId"),
+                                               expected_devices=data.get("expectedDevices")), HTTPStatus.CREATED)
+            return
+        if path == "/api/teams":
+            self.send_json(inventory.save_team(self.read_json().get("name")), HTTPStatus.CREATED)
             return
         route = re.fullmatch(r"/api/devices/([a-f0-9]+)/([a-z]+)", path)
         if route:
@@ -295,7 +313,19 @@ class Handler(SimpleHTTPRequestHandler):
         self.check_origin()
         path = urlparse(self.path).path
         if path.startswith("/api/sites/"):
-            self.send_json(inventory.save_site(self.read_json().get("name"), path.rsplit("/", 1)[-1]))
+            data = self.read_json()
+            fields = {}
+            if "teamId" in data:
+                fields["team_id"] = data["teamId"]
+            if "expectedDevices" in data:
+                fields["expected_devices"] = data["expectedDevices"]
+            self.send_json(inventory.save_site(data.get("name"), path.rsplit("/", 1)[-1], **fields))
+            return
+        if path.startswith("/api/teams/"):
+            self.send_json(inventory.save_team(self.read_json().get("name"), path.rsplit("/", 1)[-1]))
+            return
+        if path == "/api/settings":
+            self.send_json(inventory.save_settings(self.read_json()))
             return
         self.send_error(HTTPStatus.NOT_FOUND)
 
@@ -308,6 +338,10 @@ class Handler(SimpleHTTPRequestHandler):
         if path.startswith("/api/sites/"):
             inventory.delete_site(path.rsplit("/", 1)[-1])
             self.send_json({"sites": inventory.sites()})
+            return
+        if path.startswith("/api/teams/"):
+            inventory.delete_team(path.rsplit("/", 1)[-1])
+            self.send_json({"teams": inventory.teams()})
             return
         self.send_error(HTTPStatus.NOT_FOUND)
 
